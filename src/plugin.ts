@@ -1,6 +1,6 @@
 import { envValue } from "./brand";
 import { appendFileSync } from "node:fs";
-import type { Hooks, Plugin } from "@opencode-ai/plugin";
+import type { Hooks, Session } from "./host-types";
 import { selectFinalResponse, selectLatestPersisted, validID, type MessageData, type Selection } from "./final-response";
 import { defaultKokoroEngine } from "./kokoro-engine";
 import { defaultPiperEngine } from "./piper-engine";
@@ -14,7 +14,7 @@ import { flattenNarrationPlan } from "./narration-plan";
 type Result<T> = { data?: T; error?: unknown };
 export type Client = {
   session: {
-    get(input: { path: { id: string }; query: { directory: string }; signal?: AbortSignal }): Promise<Result<import("@opencode-ai/sdk").Session>>;
+    get(input: { path: { id: string }; query: { directory: string }; signal?: AbortSignal }): Promise<Result<Session>>;
     message(input: { path: { id: string; messageID: string }; query: { directory: string } }): Promise<Result<MessageData>>;
     messages?(input: { path: { id: string }; query: { directory: string; limit: number }; signal?: AbortSignal }): Promise<Result<MessageData[]>>;
   };
@@ -520,7 +520,7 @@ export async function speakOnce(text: string, env: Record<string, string | undef
 /** The player watches each playback by its own duration; this is only a last-resort ceiling for the sink. */
 const PLAYBACK_BACKSTOP_MS = 30 * 60_000;
 
-/** Transport-neutral plugin body shared by the V1 plugin and the OpenCode V2 adapter. */
+/** Transport-neutral plugin body used by the OpenCode V2 adapter. */
 export function createPluginHooks(client: Client, directory: string, publish: (command: string) => Promise<void>): Hooks {
   const log = debugLog(envValue(process.env, "LOG"));
   let enabled = envValue(process.env, "DISABLED") !== "1" && process.platform === "win32";
@@ -580,10 +580,3 @@ export function createPluginHooks(client: Client, directory: string, publish: (c
     try { await hooks.dispose?.(); } finally { await player?.dispose(); }
   } };
 }
-
-export const OpenVoxPlugin: Plugin = async ({ client, directory }) =>
-  createPluginHooks(client as unknown as Client, directory, async (command) => {
-    const result = await client.tui.publish({ query: { directory },
-      body: { type: "tui.command.execute", properties: { command } }, signal: AbortSignal.timeout(2000) });
-    if (result.error || !result.data) throw new Error("Repeat status transport failed");
-  });

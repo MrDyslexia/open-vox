@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { Event } from "@opencode-ai/sdk";
+import type { Event } from "../src/host-types";
 import { createCoordinator, type Client } from "../src/plugin";
 import type { Selection } from "../src/final-response";
 import { fixture } from "./final-response.test";

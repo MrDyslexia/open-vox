@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AssistantMessage, Part, Session, UserMessage } from "@opencode-ai/sdk";
+import type { AssistantMessage, Part, Session, UserMessage } from "../src/host-types";
 import { selectFinalResponse, selectLatestPersisted, type MessageData } from "../src/final-response";
 
 export function fixture(sessionID = "s", userID = "u", messageID = "a") {

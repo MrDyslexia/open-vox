@@ -1,1 +1,0 @@
-export { OpenVoxPlugin } from "./plugin";

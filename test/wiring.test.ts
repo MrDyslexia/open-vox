@@ -5,7 +5,7 @@ import * as childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OpenVoxPlugin, chooseEngine, createLiveSink, createOpenVox, createPauseState, disableService, liveEngine, withPause } from "../src/plugin";
+import { createPluginHooks, chooseEngine, createLiveSink, createOpenVox, createPauseState, disableService, liveEngine, withPause } from "../src/plugin";
 import * as plugin from "../src/plugin";
 import { createNarrationPlan } from "../src/markdown-narration";
 import { createConfigReader, DEFAULT_CONFIG, readConfig, writeConfig } from "../src/config";
@@ -1236,8 +1236,7 @@ describe("plugin entry point", () => {
   }
   const boot = async () => {
     const replies: string[] = [];
-    const tui = { publish: async (input: any) => { replies.push(input.body.properties.command); return { data: true }; } };
-    const hooks = await OpenVoxPlugin({ client: { ...client, tui }, directory: "/d" } as any) as any;
+    const hooks = createPluginHooks(client, "/d", async (command) => { replies.push(command); }) as any;
     const send = (m: any) => hooks.event({ event: { type: "tui.command.execute", properties: { command: encodeCommand(m) } } });
     const status = async () => {
       await send({ kind: "hello", challenge: `c-${replies.length}`, sessionID: "ses_a", expires: Date.now() + 1500 });

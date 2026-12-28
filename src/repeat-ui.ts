@@ -24,18 +24,6 @@ export const serviceIcon = (view: SidebarView): { tone: "on" | "off" | "unknown"
   clickable: view.enabled !== undefined && view.canControl,
 });
 
-type UiClient = { tui: { publish(parameters: {
-  directory: string;
-  body: { type: "tui.command.execute"; properties: { command: string } };
-}, options: { signal: AbortSignal }): Promise<{ data?: boolean; error?: unknown }> } };
-
-/** v2 SDK preserves the event under body; flattened type/properties are not a publish payload. */
-export async function publishAttached(client: UiClient, directory: string, command: string): Promise<void> {
-  const result = await client.tui.publish({ directory, body: { type: "tui.command.execute", properties: { command } } },
-    { signal: AbortSignal.timeout(CONTROL_TTL) });
-  if (result.error || !result.data) throw new Error("Control transport failed");
-}
-
 export function buttonHandlers(action: () => void, disabled: () => boolean = () => false, onRelease = false) {
   const guarded = () => { if (!disabled()) action(); };
   return { onMouseDown: onRelease ? undefined : guarded, onMouseUp: onRelease ? guarded : undefined };

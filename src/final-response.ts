@@ -1,4 +1,4 @@
-import type { Message, Part, Session } from "@opencode-ai/sdk";
+import type { Message, Part, Session } from "./host-types";
 
 export type MessageData = { info: Message; parts: Part[] };
 export type Selection = { sessionID: string; messageID: string; text: string };

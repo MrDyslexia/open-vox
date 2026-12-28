@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { createRepeatUi, buttonHandlers, publishAttached, sameView } from "../src/repeat-ui";
+import { createRepeatUi, buttonHandlers, sameView } from "../src/repeat-ui";
 import * as repeatUi from "../src/repeat-ui";
-import { createOpencodeClient } from "@opencode-ai/sdk/v2";
 import { readFileSync } from "node:fs";
 import { encodeCommand, decodeCommand, type ControlMessage } from "../src/repeat-control";
 
@@ -294,20 +293,6 @@ test("renewal transport rejection invalidates status and pending Repeat prevents
   action.ui.dispose();
 });
 
-test("attached v2 SDK publish emits the exact event body and directory through fake transport", async () => {
-  const requests: Request[] = [];
-  const client = createOpencodeClient({ baseUrl: "http://attached.invalid", fetch: (async (request: Request) => {
-    requests.push(request);
-    return new Response("true", { headers: { "Content-Type": "application/json" } });
-  }) as typeof fetch });
-  const command = encodeCommand({ kind: "hello", challenge: "c", sessionID: "s", expires: 1000 });
-  await publishAttached(client, "C:\\owned", command);
-  expect(requests).toHaveLength(1);
-  expect(new URL(requests[0]!.url).pathname).toBe("/tui/publish");
-  expect(new URL(requests[0]!.url).searchParams.get("directory")).toBe("C:\\owned");
-  expect(await requests[0]!.json()).toEqual({ type: "tui.command.execute", properties: { command } });
-});
-
 test("current TUI TSX transpiles with installed Bun; this is syntax-only, not renderer proof", () => {
   const source = readFileSync(new URL("../tui/open-vox.tsx", import.meta.url), "utf8");
   const output = new Bun.Transpiler({ loader: "tsx" }).transformSync(source);
@@ -359,7 +344,8 @@ test("V2 TUI talks to the server only through the open-vox RPC definition", () =
   expect(source).toContain('rpc.events.on("command"');
   expect(source).toContain("rpc.command({ command }");
   expect(source).not.toContain("tui.command.execute");
-  expect(source).not.toContain("@opencode-ai/plugin/tui");
+  // No V1 `@opencode-<suffix>` plugin scope; the TUI types come from `@opencode/plugin/tui`.
+  expect(source).not.toMatch(/@opencode-\w+\/plugin/);
 });
 
 test("subscribe precedes challenge; unknown, timeout, conflicting and other-session replies disable replay", async () => {

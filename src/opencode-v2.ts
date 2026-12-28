@@ -2,8 +2,7 @@
 // server plugins no raw SDK client, so this adapter translates V2 session events and
 // `session.get`/`session.context` into the V1 shapes the tested coordinator already
 // consumes. Freshness and fail-closed selection stay in `plugin.ts`/`final-response.ts`.
-import type { Event, Session } from "@opencode-ai/sdk";
-import type { Hooks } from "@opencode-ai/plugin";
+import type { Event, Hooks, Session } from "./host-types";
 import type { MessageData } from "./final-response";
 import { createPluginHooks, type Client } from "./plugin";
 import { OPEN_VOX_RPC } from "./rpc";
