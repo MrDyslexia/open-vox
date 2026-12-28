@@ -18,7 +18,7 @@ Make open-vox a V2-only plugin on `main` for OpenCode 2.6.7, continuing the unva
 - T1 — S1: restore baseline (`bun install`, `bun test`, `bun run typecheck`) — inline — commit: n/a — DONE (L5)
 - T2 — S1, S2: dependencies to `@opencode/plugin` 2.6.7 (+ `@opentui/solid`, `solid-js`); drop V1 export/publish — inline — commit: 98a3362 — DONE (L6)
 - T3 — S4: typed server (`Plugin.define`, `Rpc.define`, real `Context`/`SessionMessageInfo`) — inline — commit: 01b1c17 — DONE (L9)
-- T4 — S3, S5: harden event adapter with 2.6.7-shaped fixtures; decide `session.idle` vs `session.execution.succeeded` — inline — commit: pending — DONE (L10)
+- T4 — S3, S5: harden event adapter with 2.6.7-shaped fixtures; decide `session.idle` vs `session.execution.succeeded` — inline — commit: 902bedd — DONE (L10)
 - T5 — S6: type-checked TUI with location fallback/filter and `ResolvedTheme` check — inline — commit: pending
 - T6 — S7: packaging and install via `opencode.json` plugins — inline — commit: pending
 - T7 — S8: live isolated validation — inline (user observes audio) — commit: n/a
