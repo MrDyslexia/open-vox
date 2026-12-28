@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import plugin, { createV2Bridge, setupOpenVoxV2, type V2Context, type V2Session } from "../src/opencode-v2";
+import plugin, { createV2Bridge, setupOpenVoxV2, type V2Context, type V2Event, type V2Session } from "../src/opencode-v2";
 import { OPEN_VOX_RPC } from "../src/rpc";
 import { createCoordinator } from "../src/plugin";
 import type { Selection } from "../src/final-response";
@@ -14,16 +14,17 @@ const turn = () => [
   assistant("a2", 4, "stop", [{ type: "reasoning", text: "thinking" }, { type: "text", text: " Answer " }]),
 ];
 
+// Loose fixtures cast to the 2.6.7 types: T4 replaces them with fully 2.6.7-shaped records.
 function fakeSession(entries: unknown[] = turn(), session: Record<string, unknown> = info()): V2Session & { calls: string[] } {
   const calls: string[] = [];
   return {
     calls,
-    get: async ({ sessionID }) => { calls.push(`get:${sessionID}`); if (sessionID !== session.id) throw new Error("missing"); return session; },
-    context: async ({ sessionID }) => { calls.push(`context:${sessionID}`); if (sessionID !== session.id) throw new Error("missing"); return entries; },
-  };
+    get: async ({ sessionID }: { sessionID: string }) => { calls.push(`get:${sessionID}`); if (sessionID !== session.id) throw new Error("missing"); return session; },
+    context: async ({ sessionID }: { sessionID: string }) => { calls.push(`context:${sessionID}`); if (sessionID !== session.id) throw new Error("missing"); return entries; },
+  } as unknown as V2Session & { calls: string[] };
 }
 const v2 = (type: string, data: Record<string, unknown>, directory?: string) =>
-  ({ type, data, ...(directory ? { location: { directory } } : {}) });
+  ({ type, data, ...(directory ? { location: { directory } } : {}) }) as unknown as V2Event;
 
 test("default export satisfies the V2 loader contract", () => {
   expect(plugin.id).toBe("open-vox");
@@ -96,17 +97,17 @@ test("events from another location and unknown events are ignored", async () => 
   const bridge = createV2Bridge(session, "local");
   expect(await bridge.translate(v2("session.execution.succeeded", { sessionID: "s" }, "elsewhere"))).toEqual([]);
   expect(await bridge.translate(v2("session.renamed", { sessionID: "s" }))).toEqual([]);
-  expect(await bridge.translate({ type: "server.connected" })).toEqual([]);
+  expect(await bridge.translate({ type: "server.connected" } as unknown as V2Event)).toEqual([]);
   expect(session.calls).toEqual([]);
 });
 
 function fakeContext(events: unknown[] = []) {
   const emitted: unknown[] = [];
   const state = { registered: undefined as any, handlers: undefined as any, disposed: false };
-  const ctx: V2Context = {
+  const ctx = {
     location: { directory: "local" },
     session: fakeSession(),
-    event: { subscribe: ({ signal } = {}) => (async function* () {
+    event: { subscribe: ({ signal }: { signal?: AbortSignal } = {}) => (async function* () {
       for (const event of events) yield event;
       await new Promise(resolve => signal?.addEventListener("abort", resolve, { once: true }));
     })() },
@@ -114,7 +115,7 @@ function fakeContext(events: unknown[] = []) {
       state.registered = definition; state.handlers = handlers;
       return { events: { emit: async (name: string, data: unknown) => { emitted.push([name, data]); } }, dispose: async () => { state.disposed = true; } };
     } },
-  };
+  } as unknown as V2Context;
   return { ctx, emitted, state };
 }
 
