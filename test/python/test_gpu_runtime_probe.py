@@ -57,7 +57,9 @@ class PreloadTests(unittest.TestCase):
 
 class ManagedProbeTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()) / 'opencode')
+        scratch = Path(tempfile.gettempdir()) / 'opencode'
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / 'kokoro-gpu-venv'
         self.site = self.root / 'Lib' / 'site-packages'

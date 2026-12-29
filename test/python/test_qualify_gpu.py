@@ -15,6 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import qualify_gpu as qualify
 
 
+def setUpModule():
+    # qualify_gpu only accepts output under the approved %LOCALAPPDATA%\Temp\opencode root.
+    (Path(os.environ['LOCALAPPDATA']) / 'Temp' / 'opencode').mkdir(parents=True, exist_ok=True)
+    (Path(tempfile.gettempdir()) / 'opencode').mkdir(parents=True, exist_ok=True)
+
+
 class EvidenceTests(unittest.TestCase):
     def test_temp_scope_restores_absent_environment_keys_and_empty_cache_on_failure(self):
         approved = Path(os.environ['LOCALAPPDATA']) / 'Temp' / 'opencode'
@@ -118,7 +124,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertIs(socket.getaddrinfo, original)
 
     def test_mock_qualification_publishes_only_after_all_evidence_and_preserves_failures(self):
-        temp_root = Path(tempfile.gettempdir()) / 'opencode'
+        temp_root = Path(os.environ['LOCALAPPDATA']) / 'Temp' / 'opencode'
         with tempfile.TemporaryDirectory(dir=temp_root) as temporary:
             home = Path(temporary) / 'home'
             root = home / 'kokoro-gpu-venv'

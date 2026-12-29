@@ -6,7 +6,7 @@ import { LID_MANIFEST_PATH, narrationPaths, PN_READY_RECORD, resolveNarrationPyt
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { basename, join } from "node:path";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { WorkerChild } from "../src/narration-worker";
 
@@ -30,6 +30,7 @@ function harness() {
 
 describe("kokoro engine", () => {
   test("real asset stamps invalidate a persistent slot without hashing or loading models", async () => {
+    mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
     const root = mkdtempSync(join(tmpdir(), "opencode", "persistent-stamps-"));
     const paths = { python: join(root, "python.exe"), script: join(root, "worker.py"),
       modelPath: join(root, "model.onnx"), voicesPath: join(root, "voices.bin") };
