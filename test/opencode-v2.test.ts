@@ -4,6 +4,9 @@ import { OPEN_VOX_RPC } from "../src/rpc";
 import { createCoordinator } from "../src/plugin";
 import { selectLatestPersisted, type Selection } from "../src/final-response";
 import type { Event } from "../src/host-types";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // Fixtures are shaped like the 2.6.7 records the plugin Context returns (`session.context`,
 // `session.get`, `event.subscribe`), typed with the types derived from it.
@@ -152,13 +155,92 @@ test("events from another directory and unknown events are ignored", async () =>
   expect(session.calls).toEqual([]);
 });
 
-// --- T4 (S5): location scoping mirrors status-provider: directory AND workspaceID must match.
+// --- T4/T7 (S5): a located event must match directory AND workspaceID (as in status-provider);
+// an unlocated session event is ours only when its session is proven ours (cached per session).
 
-test("an event without a location is ignored", async () => {
-  const { session, output, run } = narrator();
-  await run(...completed("a1", "a2").map(event => ({ ...event, location: undefined })));
-  expect(output).toEqual([]);
+// Observed live on OpenCode 2.6.7 (`opencode run --standalone`, plugin location without a workspace):
+// execution events carry no `location` key at all; only the step event is located, by directory only.
+//   session.execution.started   keys=id,created,type,durable,data          data={sessionID}
+//   session.step.started        keys=id,created,type,durable,location,data location={directory}
+//                               data={sessionID,assistantMessageID,agent,model,credentialID,snapshot,started}
+//   session.execution.succeeded keys=id,created,type,durable,data          data={sessionID}
+const liveTurn = (...steps: string[]) => [
+  started("s"), ...steps.map(id => ({ ...step(id, "s"), location: { directory: "local" } })), succeeded("s"),
+].map(event => event.type === "session.step.started" ? event : (({ location: _drop, ...rest }) => rest)(event) as V2Event);
+
+test("the live 2.6.7 turn shape (unlocated execution events) narrates once for a session of the plugin directory", async () => {
+  const { output, run } = narrator();
+  const events = liveTurn("a1", "a2");
+  expect(events.map(event => "location" in event)).toEqual([false, true, true, false]);
+  await run(...events, events[3], events[3]);
+  expect(output).toEqual([narrated]);
+});
+
+test("the ownership verdict of a session is read once and cached", async () => {
+  const session = fakeSession();
+  const bridge = createV2Bridge(session, "local");
+  for (const event of [...liveTurn("a1", "a2"), ...liveTurn("a2")]) await bridge.translate(event);
+  expect(session.calls.filter(call => call.startsWith("get"))).toEqual(["get:s"]);
+});
+
+test("session.deleted clears the cached verdict", async () => {
+  const session = fakeSession();
+  const bridge = createV2Bridge(session, "local");
+  const unlocated = (event: V2Event) => (({ location: _drop, ...rest }) => rest)(event) as V2Event;
+  expect(await bridge.translate(unlocated(v2("session.deleted", { sessionID: "s" })))).toEqual([{ type: "session.deleted", properties: { info: { id: "s" } } }]);
+  await bridge.translate(unlocated(started()));
+  expect(session.calls.filter(call => call.startsWith("get"))).toEqual(["get:s", "get:s"]);
+});
+
+test("an unlocated event without a session id is ignored without any lookup", async () => {
+  const session = fakeSession();
+  const bridge = createV2Bridge(session, "local");
+  expect(await bridge.translate({ ...started(), location: undefined, data: {} } as unknown as V2Event)).toEqual([]);
   expect(session.calls).toEqual([]);
+});
+
+test("an unlocated event of a session in another directory is ignored without reading its context", async () => {
+  const session = fakeSession(turn(), { ...info(), location: { directory: "elsewhere" } });
+  const bridge = createV2Bridge(session, "local");
+  const output: Selection[] = [];
+  const coordinator = createCoordinator(bridge.client, "local", async value => { output.push(value); });
+  for (const event of completed("a1", "a2").map(event => ({ ...event, location: undefined })))
+    for (const translated of await bridge.translate(event)) await coordinator.event({ event: translated });
+  expect(output).toEqual([]);
+  expect(session.calls.filter(call => call.startsWith("context"))).toEqual([]);
+});
+
+test("an unlocated event whose session cannot be read is ignored", async () => {
+  const { session, output, run } = narrator();
+  await run(...completed("a1", "a2").map(event => ({ ...event, location: undefined, data: { ...event.data, sessionID: "gone" } }) as V2Event));
+  expect(output).toEqual([]);
+  expect(session.calls.filter(call => call.startsWith("context"))).toEqual([]);
+});
+
+test("a session.get failure for our own session fails closed", async () => {
+  const session = fakeSession();
+  const bridge = createV2Bridge({ ...session, get: async () => { throw new Error("unavailable"); } } as unknown as V2Session, "local");
+  const output: Selection[] = [];
+  const coordinator = createCoordinator(bridge.client, "local", async value => { output.push(value); });
+  for (const event of completed("a1", "a2").map(event => ({ ...event, location: undefined })))
+    for (const translated of await bridge.translate(event)) await coordinator.event({ event: translated });
+  expect(output).toEqual([]);
+  expect(session.calls.filter(call => call.startsWith("context"))).toEqual([]);
+});
+
+test("a plugin scoped to a workspace accepts unlocated events only for a session a located event proved ours", async () => {
+  const unproven = narrator(turn(), "w1");
+  await unproven.run(...completed("a1", "a2").map(event => ({ ...event, location: undefined })));
+  expect(unproven.output).toEqual([]);
+  const proven = narrator(turn(), "w1");
+  await proven.run(...liveTurn("a1", "a2").map(event => "location" in event ? { ...event, location: { directory: "local", workspaceID: "w1" } } : event));
+  expect(proven.output).toEqual([narrated]);
+});
+
+test("a session a located event proved foreign stays foreign for its unlocated events", async () => {
+  const { output, run } = narrator();
+  await run(...liveTurn("a1", "a2").map(event => "location" in event ? { ...event, location: { directory: "elsewhere" } } : event));
+  expect(output).toEqual([]);
 });
 
 test("an event from another workspace of the same directory is ignored", async () => {
@@ -367,6 +449,57 @@ test("setup bridges RPC commands both ways and cleans up", async () => {
   await cleanup();
   expect(state.disposed).toBe(true);
   expect(disposed).toBe(true);
+});
+
+test("setup narrates the live 2.6.7 turn shape once", async () => {
+  const { ctx } = fakeContext([{ events: liveTurn("a1", "a2") }]);
+  const output: Selection[] = [];
+  const cleanup = await setupOpenVoxV2(ctx, (client, directory) => {
+    const coordinator = createCoordinator(client, directory, async value => { output.push(value); });
+    return { event: coordinator.event, dispose: async () => coordinator.dispose() };
+  });
+  await Bun.sleep(100);
+  expect(output).toEqual([narrated]);
+  await cleanup();
+});
+
+test("setup with the live ctx.location shape (project, no workspaceID key) narrates the live turn once", async () => {
+  const location = { directory: "local", project: { id: "p", directory: "local", canonical: "local" } };
+  const { ctx } = fakeContext([{ events: [...liveTurn("a1", "a2"), liveTurn("a2")[2]] }], turn(), location);
+  const output: Selection[] = [];
+  const cleanup = await setupOpenVoxV2(ctx, (client, directory) => {
+    const coordinator = createCoordinator(client, directory, async value => { output.push(value); });
+    return { event: coordinator.event, dispose: async () => coordinator.dispose() };
+  });
+  await Bun.sleep(100);
+  expect(output).toEqual([narrated]);
+  await cleanup();
+});
+
+test("OPEN_VOX_LOG records event handling and ownership without message content", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "open-vox-v2-log-"));
+  const file = join(dir, "log.txt");
+  const previous = process.env.OPEN_VOX_LOG;
+  process.env.OPEN_VOX_LOG = file;
+  try {
+    const foreign = { ...v2("session.deleted", { sessionID: "f" }), location: { directory: "elsewhere" } };
+    const { ctx } = fakeContext([{ events: [...liveTurn("a1", "a2"), foreign] }]);
+    const cleanup = await setupOpenVoxV2(ctx, () => ({}));
+    await Bun.sleep(50);
+    await cleanup();
+    const log = readFileSync(file, "utf8");
+    expect(log).toContain("v2 ownership session=s ours via session.get");
+    expect(log).toContain("v2 event session.execution.started session=s -> message.updated");
+    expect(log).toContain("v2 event session.execution.succeeded session=s -> message.updated,message.updated");
+    expect(log).toContain("v2 ownership session=f foreign via location");
+    expect(log).toContain("v2 event session.deleted session=f ignored: foreign session");
+    expect(log).not.toContain("Answer");
+    expect(log).not.toContain("Question");
+    expect(log).not.toContain("TMP");
+  } finally {
+    if (previous === undefined) delete process.env.OPEN_VOX_LOG; else process.env.OPEN_VOX_LOG = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("setup scopes events to the plugin's workspace", async () => {

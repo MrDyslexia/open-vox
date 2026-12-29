@@ -395,7 +395,7 @@ export function withPause(sink: SpeechSink, isPaused: () => boolean, isEnabled: 
   return wrapped;
 }
 
-function debugLog(file: string | undefined) {
+export function debugLog(file: string | undefined) {
   return (message: string) => {
     if (!file) return;
     try { appendFileSync(file, `${new Date().toISOString()} ${message}\n`); } catch {}

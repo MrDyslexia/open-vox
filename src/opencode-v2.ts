@@ -6,7 +6,8 @@ import { Plugin } from "@opencode/plugin";
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { Event, Hooks, Session } from "./host-types";
 import type { MessageData } from "./final-response";
-import { createPluginHooks, type Client } from "./plugin";
+import { createPluginHooks, debugLog, type Client } from "./plugin";
+import { envValue } from "./brand";
 import { OPEN_VOX_RPC } from "./rpc";
 
 /** The subset of the real 2.6.7 plugin Context this entry uses. */
@@ -29,6 +30,7 @@ export const V2_EVENT_TYPES = [
 ] as const satisfies readonly V2AnyEvent["type"][];
 export type V2Event = Extract<V2AnyEvent, { type: (typeof V2_EVENT_TYPES)[number] }>;
 const handled = new Set<string>(V2_EVENT_TYPES);
+type Log = (message: string) => void;
 type V2Registration = RpcRegistration<typeof OPEN_VOX_RPC>;
 type HooksFactory = (client: Client, directory: string, publish: (command: string) => Promise<void>) => Hooks;
 
@@ -99,12 +101,21 @@ function v1Session(info: SessionInfo, compacting: number | undefined): Session {
 const injected = (message: MessageData) => message.parts.some(part => part.synthetic === true || part.type === "compaction");
 
 /**
- * One adapter per plugin instance: it owns the compaction and step state V2 reports only as
- * events. Events must match the plugin location exactly (directory and workspace, as in
- * status-provider); an event without a location is not proven to be ours and is ignored.
+ * One adapter per plugin instance: it owns the compaction, step and ownership state V2 reports
+ * only as events. In 2.6.7 an event's `location` is optional and the execution events arrive
+ * without it, so ownership is per session:
+ * - a located event is ours when its directory and workspace equal the plugin's (as in
+ *   status-provider; an undefined workspace matches only an undefined one), and that verdict
+ *   becomes its session's verdict;
+ * - an unlocated event uses its session's cached verdict, read once from `session.get`
+ *   (whose public location carries no workspace, so a plugin scoped to a workspace cannot prove
+ *   ownership that way); a lookup failure is not ours and is retried on the next event;
+ * - an unlocated event without a session id is ignored. `session.deleted` clears the verdict.
  */
-export function createV2Bridge(session: V2Session, directory: string, workspaceID?: string) {
+export function createV2Bridge(session: V2Session, directory: string, workspaceID?: string, log: Log = () => {}) {
   const compacting = new Map<string, number>();
+  /** Ownership verdict per session (true = ours). Failed lookups are not cached. */
+  const owners = new Map<string, boolean>();
   /** The assistant message of the latest step of the current execution, per session. */
   const lastStep = new Map<string, string>();
   const history = async (sessionID: string) => v1Messages(sessionID, await session.context({ sessionID }));
@@ -133,7 +144,8 @@ export function createV2Bridge(session: V2Session, directory: string, workspaceI
    */
   const turn = async (sessionID: string, final?: string): Promise<Event[]> => {
     let messages: MessageData[];
-    try { messages = await history(sessionID); } catch { return []; }
+    try { messages = await history(sessionID); }
+    catch (error) { log(`v2 context failed session=${sessionID}: ${reason(error)}`); return []; }
     const roles = messages.map(message => message.info.role);
     const start = roles.lastIndexOf("user");
     if (start < 0 || injected(messages[start])) return [];
@@ -144,16 +156,51 @@ export function createV2Bridge(session: V2Session, directory: string, workspaceI
     return events;
   };
 
-  const ours = (event: V2AnyEvent) => {
-    const location = (event as { location?: { directory?: unknown; workspaceID?: unknown } }).location;
-    return !!location && location.directory === directory && location.workspaceID === workspaceID;
+  type Located = { directory?: unknown; workspaceID?: unknown } | undefined;
+  const here = (location: { directory?: unknown; workspaceID?: unknown }) =>
+    location.directory === directory && location.workspaceID === workspaceID;
+
+  /** Whether the session of an event is ours; `undefined` when that cannot be decided now. */
+  const owned = async (sessionID: string, location: Located): Promise<boolean | undefined> => {
+    if (location) {
+      const verdict = here(location);
+      if (owners.get(sessionID) !== verdict) log(`v2 ownership session=${sessionID} ${verdict ? "ours" : "foreign"} via location`);
+      owners.set(sessionID, verdict);
+      return verdict;
+    }
+    const cached = owners.get(sessionID);
+    if (cached !== undefined) return cached;
+    let found: Located;
+    try { found = (await session.get({ sessionID }))?.location as Located; }
+    catch (error) { log(`v2 ownership session=${sessionID} unknown: session.get failed: ${reason(error)}`); return undefined; }
+    const verdict = !!found && here(found);
+    log(`v2 ownership session=${sessionID} ${verdict ? "ours" : "foreign"} via session.get`);
+    owners.set(sessionID, verdict);
+    return verdict;
   };
 
   const translate = async (input: V2AnyEvent): Promise<Event[]> => {
-    if (!input || !handled.has(input.type) || !ours(input)) return [];
+    if (!input || !handled.has(input.type)) {
+      log(`v2 event ${String(input?.type)} ignored: unhandled type`);
+      return [];
+    }
     const event = input as V2Event;
     const sessionID = event.data?.sessionID;
-    if (typeof sessionID !== "string" || !sessionID) return [];
+    if (typeof sessionID !== "string" || !sessionID) {
+      log(`v2 event ${event.type} ignored: no session id`);
+      return [];
+    }
+    const verdict = await owned(sessionID, (event as { location?: Located }).location);
+    if (verdict !== true) {
+      log(`v2 event ${event.type} session=${sessionID} ignored: ${verdict === false ? "foreign session" : "ownership unknown"}`);
+      return [];
+    }
+    const out = await adapt(event, sessionID);
+    log(`v2 event ${event.type} session=${sessionID} -> ${out.map(e => e.type).join(",") || "none"}`);
+    return out;
+  };
+
+  const adapt = async (event: V2Event, sessionID: string): Promise<Event[]> => {
     const v1 = (type: string, properties: unknown) => [{ type, properties } as Event];
     switch (event.type) {
       case "session.execution.started": lastStep.delete(sessionID); return turn(sessionID);
@@ -162,7 +209,7 @@ export function createV2Bridge(session: V2Session, directory: string, workspaceI
       case "session.execution.failed":
       case "session.execution.interrupted":
       case "session.step.failed": return v1("session.error", { sessionID });
-      case "session.deleted": compacting.delete(sessionID); lastStep.delete(sessionID); return v1("session.deleted", { info: { id: sessionID } });
+      case "session.deleted": compacting.delete(sessionID); lastStep.delete(sessionID); owners.delete(sessionID); return v1("session.deleted", { info: { id: sessionID } });
       case "session.revert.staged":
       case "session.revert.committed": return v1("message.removed", { sessionID });
       case "session.compaction.started": {
@@ -183,6 +230,9 @@ export function createV2Bridge(session: V2Session, directory: string, workspaceI
   return { client, translate };
 }
 
+/** An error's message only (never session content): ids and host error text for diagnosis. */
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 // The V2 event stream ends or throws when the server restarts; reconnect with a bounded
 // doubling delay that resets once real events flow again.
 const RETRY_MIN_MS = 50;
@@ -196,7 +246,9 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => 
 
 export async function setupOpenVoxV2(ctx: V2Context, factory: HooksFactory = createPluginHooks): Promise<() => Promise<void>> {
   const directory = ctx.location.directory;
-  const bridge = createV2Bridge(ctx.session, directory, ctx.location.workspaceID);
+  const log = debugLog(envValue(process.env, "LOG"));
+  log(`v2 setup directory=${directory} workspace=${ctx.location.workspaceID ?? "none"}`);
+  const bridge = createV2Bridge(ctx.session, directory, ctx.location.workspaceID, log);
   let registration: V2Registration | undefined;
   const hooks = factory(bridge.client, directory, async (command) => {
     if (!registration) throw new Error("Repeat status transport failed");
@@ -230,9 +282,12 @@ export async function setupOpenVoxV2(ctx: V2Context, factory: HooksFactory = cre
             // The plugin event domain never yields `server.connected` (excluded from its type),
             // so every event is real traffic and resets the backoff.
             retryMs = RETRY_MIN_MS;
-            try { for (const translated of await bridge.translate(event)) forward(translated); } catch {}
+            try { for (const translated of await bridge.translate(event)) forward(translated); }
+            catch (error) { log(`v2 event ${String(event?.type)} failed: ${reason(error)}`); }
           }
-        } catch {
+          if (!abort.signal.aborted) log("v2 event stream ended; resubscribing");
+        } catch (error) {
+          if (!abort.signal.aborted) log(`v2 event stream failed: ${reason(error)}; resubscribing`);
           // Events missed while disconnected are lost; the next turn starts fresh. Replayed
           // events reuse this bridge and coordinator, whose message claims keep narration single.
         }

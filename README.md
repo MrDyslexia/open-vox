@@ -69,6 +69,20 @@ open-vox install
 opencode --standalone --print-logs
 ```
 
+Cautions:
+
+- `OPENCODE_CONFIG_DIR` set in a shell is inherited by every OpenCode process
+  started from it, including `opencode service restart` / service start. Never
+  restart or start the background service from that shell: the service would
+  then run with the isolated config and your normal OpenCode sessions would use
+  it too. Use a fresh shell without the variable for service commands.
+- Observed on OpenCode 2.6.7: with an isolated `OPENCODE_CONFIG_DIR`, model
+  calls failed with `AI.Error` even with open-vox not installed (empty, copied
+  and fully cloned config directories all failed). If prompts fail there, check
+  the same setup without open-vox before suspecting the plugin.
+- Set `OPEN_VOX_LOG=<file>` before starting OpenCode to log how the plugin
+  handles each session event (see Environment variables).
+
 ## Terminal commands
 
 Settings live in `%LOCALAPPDATA%\open-vox\config.json` and apply immediately, with
@@ -534,7 +548,10 @@ Colors come from the active OpenCode 2.x theme.
 ## How it works
 
 1. `src/opencode-v2.ts` subscribes only to the session events it handles and
-   ignores events from another directory or workspace (or without a location).
+   ignores events from another directory or workspace. OpenCode 2.6.7 sends the
+   execution events without a location, so those are accepted only for a session
+   proven to be in this directory (by a located event of that session or, once
+   per session, by `session.get`); if that cannot be proven, nothing is narrated.
    A response is considered final only on `session.execution.succeeded`, and only
    the assistant message of that execution's latest step is a candidate; failed or
    interrupted executions narrate nothing. If the turn contains injected or unknown
@@ -636,7 +653,11 @@ These override the settings file when set:
 - `OPEN_VOX_HOME`: where models and settings live (default `%LOCALAPPDATA%\open-vox`).
 - `OPENCODE_CONFIG_DIR`: OpenCode config directory used by `install`, `uninstall`,
   `doctor` and `status` (default `~/.config/opencode`; `--config-dir` overrides it).
-- `OPEN_VOX_LOG=<file>`: write a small diagnostic log.
+- `OPEN_VOX_LOG=<file>`: write a small diagnostic log. It records plugin
+  startup, each V2 session event and its result (`v2 event <type> session=<id>
+  -> <translated events>` or `ignored: <reason>`), session ownership verdicts
+  (`v2 ownership session=<id> ours|foreign via location|session.get`) and
+  event-stream reconnects. It never records message text.
 
 ## Verify locally
 
