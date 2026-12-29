@@ -1,21 +1,23 @@
-// @ts-nocheck
 /** @jsxImportSource @opentui/solid */
 // OpenCode V2 TUI plugin: confirmed instance controls in the sidebar.
 // `open-vox install` copies this file to `tui-plugins/open-vox/tui.tsx` in the OpenCode config
 // directory and rewrites the "../src/*" imports below to absolute URLs, so it resolves solid and
 // opentui from OpenCode's own dependencies (a second copy would break reactivity).
-import type { Context } from "@opencode/plugin/tui"
-import { For, createMemo, createSignal, onCleanup } from "solid-js"
+import type { Plugin } from "@opencode/plugin/tui"
+import { createSignal, onCleanup } from "solid-js"
 import { KOKORO_VOICES, readConfig, writeConfig } from "../src/config"
-import { createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
+import { type SidebarView, createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
 import { OPEN_VOX_RPC } from "../src/rpc"
+import { acceptCommandEvent, resolveLocation, sidebarPalette } from "./rpc-scope"
 
 const id = "open-vox"
 
 const label = (voiceId: string) => KOKORO_VOICES.find((v) => v.id === voiceId)?.label ?? voiceId
 
-function Block(props: { ctx: Context; sessionID: string }) {
-  const theme = () => props.ctx.theme
+function Block(props: { ctx: Plugin.Context; sessionID: string }) {
+  const theme = () => sidebarPalette(props.ctx.theme)
+  // The TUI may have no location of its own; then it talks to the host default location.
+  const location = () => resolveLocation(props.ctx)
   const [config, setConfig] = createSignal(readConfig())
   // The CLI and other sessions can change the shared voice settings, so keep the block in sync.
   // Pause is not a shared setting: it is per plugin instance and shown from the confirmed status reply.
@@ -27,13 +29,17 @@ function Block(props: { ctx: Context; sessionID: string }) {
     return route.type === "session" && route.sessionID === props.sessionID ? props.sessionID : ""
   }
   // Pause, service and playback preference remain neutral until confirmed by this instance.
-  const [view, setView] = createSignal({ paused: undefined, enabled: undefined, canControl: false, canRepeat: false, canSpeak: false, playbackSpeed: undefined }, { equals: sameView })
+  const [view, setView] = createSignal<SidebarView>({ paused: undefined, enabled: undefined, canControl: false, canRepeat: false, canSpeak: false, playbackSpeed: undefined }, { equals: sameView })
   // V2 replaces the V1 TUI command bus with plugin RPC: requests are method calls to the
-  // server plugin of this TUI's location, replies arrive as RPC events.
+  // server plugin of this TUI's location, replies arrive as RPC events (only those of that
+  // location carrying a string command are accepted).
   const rpc = props.ctx.client.rpc(OPEN_VOX_RPC)
   const repeat = createRepeatUi({
-    subscribe: (receive) => rpc.events.on("command", (event) => receive(event.data.command)),
-    publish: async (command) => { await rpc.command({ command }, props.ctx.location ? { location: props.ctx.location } : undefined) },
+    subscribe: (receive) => rpc.events.on("command", (event) => {
+      const command = acceptCommandEvent(event, location())
+      if (command !== undefined) receive(command)
+    }),
+    publish: async (command) => { await rpc.command({ command }, { location: location() }) },
     onChange: () => setView(repeat.view(session())),
   })
   const paused = () => view().paused === true
@@ -126,12 +132,12 @@ function Block(props: { ctx: Context; sessionID: string }) {
   )
 }
 
-const setup = (ctx: Context) =>
+const setup = (ctx: Plugin.Context) =>
   ctx.ui.slot({
     append: "sidebar.content",
     render: (input) => <Block ctx={ctx} sessionID={input.sessionID} />,
   })
 
-const plugin = { id, setup }
+const plugin: Plugin.Definition = { id, setup }
 
 export default plugin
