@@ -64,6 +64,15 @@ test("TUI is type-checked and wired through the location scope", () => {
   expect(tsconfig.compilerOptions.jsxImportSource).toBe("@opentui/solid");
 });
 
+test("sidebar keeps the device status separate from a clearly marked profile control", () => {
+  const source = tuiSource();
+  expect(source).toContain('flexDirection="column" gap={0}');
+  expect(source).toContain('Runtime: ');
+  expect(source).toContain('onMouseDown={toggleProfile.onMouseDown}');
+  expect(source).not.toContain('paddingTop={1}');
+  expect(source).not.toContain('paddingBottom={1}');
+});
+
 test("device row carries a clickable CPU/GPU control that toasts the refusal reason", () => {
   const source = tuiSource();
   expect(source).toContain("profileToggle(view())");

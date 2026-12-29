@@ -194,21 +194,21 @@ describe("appHome", () => {
 describe("runtime profile gate", () => {
   test("cpu is always allowed and never inspects the GPU", () => {
     let calls = 0;
-    expect(runtimeProfileRefusal("cpu", DEFAULT_CONFIG, () => { calls++; return { qualified: false, code: "x" }; })).toBeUndefined();
+    expect(runtimeProfileRefusal("cpu", () => { calls++; return { qualified: false, code: "x" }; })).toBeUndefined();
     expect(calls).toBe(0);
   });
-  test("cuda13 requires the ONNX backend before GPU inspection", () => {
+  test("cuda13 needs only the Kokoro GPU qualification, whatever the LID backend", () => {
+    // The gate no longer reads the backend: a qualified Kokoro GPU env suffices with torch or onnx.
     let calls = 0;
-    expect(runtimeProfileRefusal("cuda13", DEFAULT_CONFIG, () => { calls++; return { qualified: true, code: "qualified-cuda13" }; }))
-      .toBe("GPU needs the ONNX backend: run open-vox narration-backend onnx");
-    expect(calls).toBe(0);
+    expect(runtimeProfileRefusal("cuda13", () => { calls++; return { qualified: true, code: "qualified-cuda13" }; })).toBeUndefined();
+    expect(calls).toBe(1);
   });
-  test("cuda13 requires qualification of both GPU environments", () => {
-    const onnx = { ...DEFAULT_CONFIG, narrationBackend: "onnx" as const };
-    expect(runtimeProfileRefusal("cuda13", onnx, () => ({ qualified: false, code: "gpu-dependencies-unavailable" })))
-      .toBe("GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor");
-    expect(runtimeProfileRefusal("cuda13", onnx, () => { throw new Error("boom"); }))
-      .toBe("GPU not qualified (gpu-status-unavailable): see open-vox doctor");
-    expect(runtimeProfileRefusal("cuda13", onnx, () => ({ qualified: true, code: "qualified-cuda13" }))).toBeUndefined();
+  test("cuda13 is refused with the Kokoro qualification code when Kokoro is not qualified", () => {
+    expect(runtimeProfileRefusal("cuda13", () => ({ qualified: false, code: "gpu-dependencies-unavailable" })))
+      .toBe("Kokoro GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor");
+    expect(runtimeProfileRefusal("cuda13", () => ({ qualified: false, code: "gpu-profile-unqualified" })))
+      .toBe("Kokoro GPU not qualified (gpu-profile-unqualified): see open-vox doctor");
+    expect(runtimeProfileRefusal("cuda13", () => { throw new Error("boom"); }))
+      .toBe("Kokoro GPU not qualified (gpu-status-unavailable): see open-vox doctor");
   });
 });

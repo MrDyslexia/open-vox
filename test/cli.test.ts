@@ -47,18 +47,62 @@ describe("explicit GPU setup and activation", () => {
     expect(await runCli(["setup", "gpu"], h.deps)).toBe(0);
     expect(h.out).toEqual(["setup gpu"]); expect(h.spoken).toEqual([]); expect(h.files.size).toBe(0);
   });
-  test("unqualified, partially ready, unsupported and Torch-profile activation preserve config", async () => {
-    for (const gpu of [{ ready: false, qualified: false }, { ready: true, qualified: false }, { ready: true, qualified: true }]) {
-      const h = harness({ gpuStatus: () => ({ ...gpu, code: "mock" }) });
-      if (!gpu.qualified) h.deps.writeConfig({ narrationBackend: "onnx", speed: 1.2 });
+  test("setup gpu --kokoro-only passes the Kokoro-only plan; any other flag is a usage error", async () => {
+    const calls: unknown[] = [];
+    const h = harness({ setup: async (what, options) => { calls.push([what, options]); } });
+    expect(await runCli(["setup", "gpu", "--kokoro-only"], h.deps)).toBe(0);
+    expect(calls).toEqual([["gpu", { kokoroOnly: true }]]);
+    expect(await runCli(["setup", "gpu"], h.deps)).toBe(0);
+    expect(calls).toEqual([["gpu", { kokoroOnly: true }], ["gpu", undefined]]);
+    for (const argv of [["setup", "gpu", "--lid-only"], ["setup", "gpu", "--kokoro-only", "x"], ["setup", "kokoro", "--kokoro-only"]]) {
+      expect(await runCli(argv, h.deps)).toBe(2);
+    }
+    expect(calls).toHaveLength(2);
+    expect(h.err.at(-1)).toBe("Usage: open-vox setup kokoro|piper|narration|gpu [--kokoro-only]");
+    expect(HELP).toContain("setup gpu [--kokoro-only]");
+  });
+  test("unqualified Kokoro GPU refuses cuda13 with exit 1, the reason, and config preserved", async () => {
+    for (const kokoro of [{ ready: false, qualified: false, code: "gpu-dependencies-unavailable" }, { ready: true, qualified: false, code: "gpu-profile-unqualified" }]) {
+      // The LID env being qualified does not help: only Kokoro gates cuda13.
+      const lid = { ready: true, qualified: true, code: "qualified-cuda13" };
+      const h = harness({ gpuStatus: () => ({ ...kokoro, lid, kokoro }) });
+      h.deps.writeConfig({ narrationBackend: "onnx", speed: 1.2 });
       const before = structuredClone(h.config());
       expect(await runCli(["runtime-profile", "cuda13"], h.deps)).toBe(1);
+      expect(h.err).toEqual([`CUDA13 refused: Kokoro GPU not qualified (${kokoro.code}): see open-vox doctor. Settings were preserved.`]);
+      expect(h.out).toEqual([]);
       expect(h.config()).toEqual(before);
       expect(await runCli(["runtime-profile", "C:\\foreign\\python.exe"], h.deps)).toBe(2);
     }
+    const missing = harness();
+    expect(await runCli(["runtime-profile", "cuda13"], missing.deps)).toBe(1);
+    expect(missing.err).toEqual(["CUDA13 refused: Kokoro GPU not qualified (gpu-status-unavailable): see open-vox doctor. Settings were preserved."]);
+    expect(missing.config()).toEqual(DEFAULT_CONFIG);
+  });
+  test("Kokoro-only qualification allows cuda13 with the torch backend", async () => {
+    const unq = { ready: false, qualified: false, code: "gpu-dependencies-unavailable" };
+    const kokoro = { ready: true, qualified: true, code: "qualified-cuda13" };
+    const h = harness({ gpuStatus: () => ({ ...unq, lid: unq, kokoro }) });
+    expect(h.config().narrationBackend).toBe("torch");
+    expect(await runCli(["runtime-profile", "cuda13"], h.deps)).toBe(0);
+    expect(h.out).toEqual(["Runtime profile set to cuda13."]); expect(h.err).toEqual([]);
+    expect(h.config()).toEqual({ ...DEFAULT_CONFIG, runtimeProfile: "cuda13" });
+  });
+  test("doctor reports Kokoro and LID GPU qualification separately", async () => {
+    const unq = { ready: false, qualified: false, code: "gpu-dependencies-unavailable" };
+    const ok = { ready: true, qualified: true, code: "qualified-cuda13" };
+    const h = harness({ gpuStatus: () => ({ ...unq, lid: unq, kokoro: ok }) });
+    await runCli(["doctor"], h.deps);
+    expect(h.out.filter(l => l.includes("CUDA13"))).toEqual([
+      "OK   CUDA13 profile: Kokoro qualified-cuda13 (dependencies ready, inference qualified); LID gpu-dependencies-unavailable (dependencies unavailable, inference unqualified; LID stays on CPU); requested cpu"]);
+    const none = harness({ gpuStatus: () => ({ ...unq, lid: unq, kokoro: unq }) });
+    await runCli(["doctor"], none.deps);
+    expect(none.out.filter(l => l.includes("CUDA13"))).toEqual([
+      "INFO CUDA13 profile: Kokoro gpu-dependencies-unavailable (dependencies unavailable, inference unqualified); LID gpu-dependencies-unavailable (dependencies unavailable, inference unqualified; LID stays on CPU); requested cpu"]);
   });
   test("qualification permits only an explicit profile patch, and CPU rollback stays explicit", async () => {
-    const h = harness({ gpuStatus: () => ({ ready: true, qualified: true, code: "qualified-cuda13" }) });
+    const both = { ready: true, qualified: true, code: "qualified-cuda13" };
+    const h = harness({ gpuStatus: () => ({ ...both, lid: both, kokoro: both }) });
     h.deps.writeConfig({ narrationBackend: "onnx", speed: 1.2, voices: { en: "bm_george" } });
     expect(await runCli(["runtime-profile", "cuda13"], h.deps)).toBe(0);
     expect(h.config()).toMatchObject({ runtimeProfile: "cuda13", speed: 1.2, voices: { en: "bm_george" } });

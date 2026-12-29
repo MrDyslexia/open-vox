@@ -1275,7 +1275,7 @@ describe("plugin entry point", () => {
       const p = await boot();
       const first = await p.status();
       expect(first).toMatchObject({ runtimeProfile: "cpu", gpuAvailable: false,
-        gpuReason: "GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor" });
+        gpuReason: "Kokoro GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor" });
       await p.send(control(first.instance!, "g1", "profile:cuda13"));
       expect(readFileSync(join(home, "config.json"), "utf8")).toBe(onnx);
       expect(await p.status()).toMatchObject({ runtimeProfile: "cpu", gpuAvailable: false });
@@ -1285,8 +1285,9 @@ describe("plugin entry point", () => {
     await withPluginEnv(gpu, async (home) => {
       const p = await boot();
       const first = await p.status();
+      // The torch backend no longer blocks cuda13: only the Kokoro GPU qualification does.
       expect(first).toMatchObject({ runtimeProfile: "cuda13", gpuAvailable: false,
-        gpuReason: "GPU needs the ONNX backend: run open-vox narration-backend onnx" });
+        gpuReason: "Kokoro GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor" });
       await p.send(control(first.instance!, "c1", "profile:cpu"));
       // Only runtimeProfile changes; unknown keys survive (same writer as the CLI).
       expect(JSON.parse(readFileSync(join(home, "config.json"), "utf8"))).toEqual({ narrationBackend: "torch", runtimeProfile: "cpu", extra: 1 });
@@ -1296,10 +1297,11 @@ describe("plugin entry point", () => {
   });
 
   test("runtime profile control accepts qualified cuda13, skips no-op writes and reports write failures", () => {
-    let config = { ...DEFAULT_CONFIG, narrationBackend: "onnx" as const };
+    // Default torch backend: a qualified Kokoro GPU env is enough.
+    let config = { ...DEFAULT_CONFIG };
     let qualified = false, invalidations = 0;
     const writes: string[] = [];
-    const unqualified = "GPU not qualified (gpu-profile-unqualified): see open-vox doctor";
+    const unqualified = "Kokoro GPU not qualified (gpu-profile-unqualified): see open-vox doctor";
     const r = plugin.createRuntimeProfileControl({ config: () => config, invalidate: () => { invalidations++; }, now: () => 0,
       gpuStatus: () => ({ qualified, code: qualified ? "qualified-cuda13" : "gpu-profile-unqualified" }),
       write: profile => { writes.push(profile); config = { ...config, runtimeProfile: profile }; } });

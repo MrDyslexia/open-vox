@@ -56,6 +56,14 @@ test("sidebar device row is muted below the title and before buttons, and TSX tr
   expect(new Bun.Transpiler({ loader: "tsx" }).transformSync(source)).toContain("deviceLabel(view())");
 });
 
+test("sidebar controls use padded chips with a distinct disabled state", () => {
+  const source = readFileSync(new URL("../tui/open-vox.tsx", import.meta.url), "utf8");
+  expect(source).toContain("paddingLeft={1}");
+  expect(source).toContain("paddingRight={1}");
+  expect(source).toContain("disabled() ? theme().background : active?.() ? theme().warning");
+  expect(source).toContain("Runtime: ");
+});
+
 test("healthy renewal stays available through unresolved hello publication and settlement", async () => {
   const h = renewalHarness(); await h.accept();
   let resolve!: () => void;
