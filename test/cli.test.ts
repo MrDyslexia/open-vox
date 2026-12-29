@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { runCli, type CliDeps } from "../src/cli";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HELP, runCli, type CliDeps } from "../src/cli";
 import { DEFAULT_CONFIG, parseConfig, type Config } from "../src/config";
 import type { InstallFs } from "../src/installer";
 import { setupKokoro, KOKORO_FILES } from "../src/setup";
@@ -10,8 +13,11 @@ function harness(overrides: Partial<CliDeps> = {}) {
   const out: string[] = [];
   const err: string[] = [];
   const files = new Map<string, string>();
+  const under = (dir: string, p: string) => p === dir || p.startsWith(dir + "\\");
   const fs: InstallFs = {
-    read: (p) => files.get(p), write: (p, d) => { files.set(p, d); }, remove: (p) => { files.delete(p); }, exists: (p) => files.has(p),
+    read: (p) => files.get(p), write: (p, d) => { files.set(p, d); },
+    remove: (p) => { for (const k of [...files.keys()]) if (under(p, k)) files.delete(k); },
+    exists: (p) => [...files.keys()].some((k) => under(p, k)),
   };
   const spoken: string[] = [];
   const deps: CliDeps = {
@@ -23,7 +29,7 @@ function harness(overrides: Partial<CliDeps> = {}) {
       toneWeight: { ...config.toneWeight, ...(patch.toneWeight ?? {}) },
     }); return config; },
     configPath: "C:\\h\\config.json",
-    installFs: fs, configDir: "C:\\cfg", repoRoot: "C:\\repo", tuiTemplate: 'import "../src/config";',
+    installFs: fs, configDir: "C:\\cfg", repoRoot: "C:\\repo",
     exists: () => false,
     env: {},
     say: async (text) => { spoken.push(text); },
@@ -190,24 +196,138 @@ describe("say", () => {
   });
 });
 
+const OC = "C:\\cfg\\opencode.json";
+const plugins = (h: { files: Map<string, string> }, path = OC) => JSON.parse(h.files.get(path)!).plugins;
+
 describe("install / uninstall", () => {
-  test("install writes the loaders and prints what to do next", async () => {
+  test("install registers the checkout in opencode.json plugins, copies nothing and prints what to do next", async () => {
     const { code, h } = await run(["install"]);
     expect(code).toBe(0);
-    expect(h.files.has("C:\\cfg\\plugins\\open-vox.js")).toBe(true);
-    expect(h.files.has("C:\\cfg\\tui-plugins\\open-vox\\tui.tsx")).toBe(true);
-    expect(h.out.join("\n")).toMatch(/Restart OpenCode/i);
+    expect([...h.files.keys()]).toEqual([OC]);
+    expect(plugins(h)).toEqual(["C:\\repo"]);
+    expect(h.out).toEqual([
+      'Registered C:\\repo in C:\\cfg\\opencode.json "plugins" (server plugin and sidebar block).',
+      "OpenCode loads it from this checkout: keep it in place and its dependencies installed (bun install).",
+      "Restart OpenCode to load the changes.",
+    ]);
+    expect(h.err).toEqual([]);
   });
-  test("--no-tui skips the sidebar plugin", async () => {
-    const { h } = await run(["install", "--no-tui"]);
-    expect(h.files.has("C:\\cfg\\tui-plugins\\open-vox\\tui.tsx")).toBe(false);
-  });
-  test("uninstall removes them", async () => {
+  test("a second install reports it is already registered and changes nothing", async () => {
     const h = harness();
     await runCli(["install"], h.deps);
+    const before = new Map(h.files);
+    h.out.length = 0;
+    expect(await runCli(["install"], h.deps)).toBe(0);
+    expect(h.files).toEqual(before);
+    expect(h.out[0]).toBe("Already registered in C:\\cfg\\opencode.json.");
+  });
+  test("install keeps other plugins and settings", async () => {
+    const h = harness();
+    h.files.set(OC, JSON.stringify({ model: "m", plugins: ["other"] }));
+    await runCli(["install"], h.deps);
+    expect(JSON.parse(h.files.get(OC)!)).toEqual({ model: "m", plugins: ["other", "C:\\repo"] });
+  });
+  test("--config-dir selects the OpenCode config directory", async () => {
+    const { code, h } = await run(["install", "--config-dir", "D:\\iso"]);
+    expect(code).toBe(0);
+    expect(plugins(h, "D:\\iso\\opencode.json")).toEqual(["C:\\repo"]);
+    expect(h.files.has(OC)).toBe(false);
+  });
+  test("--no-tui is rejected because one entry loads the server and the sidebar", async () => {
+    const { code, h } = await run(["install", "--no-tui"]);
+    expect(code).toBe(2);
+    expect(h.err).toEqual(['--no-tui is no longer supported: one "plugins" entry loads both the server plugin and the sidebar block.']);
+    expect(h.files.size).toBe(0);
+  });
+  test("an unparsable opencode.json fails the install without changing it", async () => {
+    const h = harness();
+    h.files.set(OC, "{ nope");
+    expect(await runCli(["install"], h.deps)).toBe(1);
+    expect(h.files.get(OC)).toBe("{ nope");
+    expect(h.err.join("\n")).toMatch(/^Could not register the plugin: .*opencode\.json/);
+  });
+  test("uninstall removes only the entry and keeps other plugins", async () => {
+    const h = harness();
+    h.files.set(OC, JSON.stringify({ plugins: ["other"] }));
+    await runCli(["install"], h.deps);
+    h.out.length = 0;
     const code = await runCli(["uninstall"], h.deps);
     expect(code).toBe(0);
-    expect(h.files.has("C:\\cfg\\plugins\\open-vox.js")).toBe(false);
+    expect(plugins(h)).toEqual(["other"]);
+    expect(h.out).toEqual([
+      "Removed the plugin from C:\\cfg\\opencode.json. Your settings and downloaded voices were kept.",
+      "Restart OpenCode to unload it.",
+    ]);
+  });
+  test("uninstall when not registered says so", async () => {
+    const { code, h } = await run(["uninstall"]);
+    expect(code).toBe(0);
+    expect(h.out[0]).toBe("open-vox was not registered in C:\\cfg. Your settings and downloaded voices were kept.");
+    expect(h.files.size).toBe(0);
+  });
+  test("uninstall reports an opencode.json it cannot edit and fails", async () => {
+    const h = harness();
+    h.files.set(OC, "{ nope");
+    expect(await runCli(["uninstall"], h.deps)).toBe(1);
+    expect(h.err.join("\n")).toMatch(/^Warning: .*opencode\.json/);
+    expect(h.files.get(OC)).toBe("{ nope");
+  });
+  test("uninstall also removes old install files and reports it", async () => {
+    const h = harness();
+    h.files.set("C:\\cfg\\plugins\\open-vox.js", "old");
+    h.files.set("C:\\cfg\\tui-plugins\\open-vox\\tui.tsx", "old");
+    expect(await runCli(["uninstall"], h.deps)).toBe(0);
+    expect(h.files.size).toBe(0);
+    expect(h.out.join("\n")).toMatch(/Removed old plugin files/);
+  });
+  test("help documents the opencode.json registration and no longer offers --no-tui", () => {
+    expect(HELP).toContain("install [--config-dir <dir>]");
+    expect(HELP).toContain('Add this checkout to OpenCode\'s opencode.json "plugins" (server + sidebar)');
+    expect(HELP).toContain("uninstall [--config-dir <dir>]");
+    expect(HELP).not.toContain("--no-tui");
+  });
+  test("status and doctor report the registration", async () => {
+    const h = harness({ exists: () => true });
+    await runCli(["status"], h.deps);
+    expect(h.out).toContain("plugin: not installed");
+    await runCli(["install"], h.deps);
+    h.out.length = 0;
+    await runCli(["status"], h.deps);
+    expect(h.out).toContain("plugin: installed (C:\\cfg\\opencode.json)");
+    h.out.length = 0;
+    await runCli(["doctor"], h.deps);
+    expect(h.out).toContain("OK   OpenCode plugin: registered in C:\\cfg\\opencode.json (server and sidebar)");
+    expect(h.out.join("\n")).not.toMatch(/Server plugin|Sidebar block/);
+  });
+  test("doctor fails when the plugin is not registered and warns about leftover old files", async () => {
+    const h = harness({ exists: () => true });
+    h.files.set("C:\\cfg\\plugins\\open-vox.js", "old");
+    expect(await runCli(["doctor"], h.deps)).toBe(1);
+    expect(h.out).toContain("FAIL OpenCode plugin: not registered; run: open-vox install");
+    expect(h.out).toContain("WARN Old install files: present; run: open-vox install");
+  });
+  test("the real CLI honors OPENCODE_CONFIG_DIR with a temporary config directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "open-vox-cfg-"));
+    const home = mkdtempSync(join(tmpdir(), "open-vox-home-"));
+    try {
+      mkdirSync(join(dir, "tui-plugins", "open-vox"), { recursive: true });
+      writeFileSync(join(dir, "tui-plugins", "open-vox", "tui.tsx"), "old");
+      writeFileSync(join(dir, "opencode.json"), JSON.stringify({ plugins: ["other"] }));
+      const root = join(import.meta.dir, "..");
+      const cli = (command: string) => Bun.spawnSync([process.execPath, join(root, "src", "cli.ts"), command], {
+        env: { ...process.env, OPENCODE_CONFIG_DIR: dir, OPEN_VOX_HOME: home }, stdout: "pipe", stderr: "pipe",
+      });
+      const installed = cli("install");
+      expect(installed.stderr.toString()).toBe("");
+      expect(installed.exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(join(dir, "opencode.json"), "utf8")).plugins).toEqual(["other", root]);
+      expect(existsSync(join(dir, "tui-plugins", "open-vox"))).toBe(false);
+      expect(cli("uninstall").exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(join(dir, "opencode.json"), "utf8")).plugins).toEqual(["other"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 
@@ -349,7 +469,7 @@ describe("data folder migration", () => {
     const code = await runCli(["install"], h.deps);
     expect(code).toBe(0);
     expect(h.err.join("\n")).toMatch(/EBUSY/);
-    expect(h.files.has("C:\\cfg\\plugins\\open-vox.js")).toBe(true);
+    expect(plugins(h)).toEqual(["C:\\repo"]);
   });
   test("install tells the user when old plugin files were removed", async () => {
     const h = harness();
@@ -398,7 +518,7 @@ describe("ONNX narration provisioning and doctor", () => {
   test("doctor reports an absent ONNX environment as informational and keeps exit 0", async () => {
     const h = harness({ exists: () => true, narrationStatus: async () => ({ ready: true, code: "verified-local-assets-and-dependencies" }),
       narrationOnnxStatus: async () => ({ ready: false, code: "missing-managed-environment" }) });
-    h.deps.installFs.write("C:\\cfg\\plugins\\open-vox.js", "x");
+    h.deps.installFs.write("C:\\cfg\\opencode.json", JSON.stringify({ plugins: ["C:\\repo"] }));
     const code = await runCli(["doctor"], h.deps);
     expect(h.out.join("\n")).toMatch(/INFO Contextual narration \(ONNX\): not provisioned/);
     expect(h.out.join("\n")).not.toMatch(/WARN.*ONNX|FAIL.*ONNX/);

@@ -1,146 +1,224 @@
 import { win32 } from "node:path";
+import { applyEdits, modify, parseTree, type Node, type ParseError } from "jsonc-parser";
 import { LEGACY, NAME } from "./brand";
 
 export type InstallFs = {
   read: (path: string) => string | undefined;
   write: (path: string, data: string) => void;
+  /** Removes a file, or a directory with everything under it. Missing paths are ignored. */
   remove: (path: string) => void;
   exists: (path: string) => boolean;
 };
 export type InstallOptions = {
   fs: InstallFs;
-  /** OpenCode config directory, e.g. %USERPROFILE%\.config\opencode */
+  /** OpenCode config directory, e.g. %USERPROFILE%\.config\opencode or $OPENCODE_CONFIG_DIR. */
   configDir: string;
-  /** Absolute path of this repository checkout. */
+  /** Absolute path of this repository checkout: the `plugins` entry OpenCode loads. */
   repoRoot: string;
-  /** Source of the TUI plugin; its `"../src/*"` imports are rewritten to absolute URLs. */
-  tuiTemplate: string;
 };
-export type InstallResult = { plugin: string; tui: boolean; tuiFile?: string; warnings: string[]; removedLegacy: boolean };
-export type InstallState = { plugin: boolean; tuiFile: boolean; tuiRegistered: boolean };
+export type InstallResult = { configFile: string; entry: string; changed: boolean; removedLegacy: boolean };
+export type UninstallResult = { removed: string[]; removedLegacy: boolean; warnings: string[] };
+export type InstallState = { registered: boolean; configFile?: string; legacy: boolean };
 
-// OpenCode V2 loads TUI plugins listed in cli.json `plugins`, and only as directories holding a
-// `tui.*` entry; single-file targets are skipped. The V1 layout (a single .tsx file registered
-// in tui.json) is migrated away on install.
+// OpenCode 2.6.7 loads a local directory listed in opencode.json `plugins` through its package.json
+// `exports` (`./server`, `./tui`). Earlier installs copied loaders into the config dir instead; those
+// files and their cli.json/tui.json registrations are removed on install and uninstall.
 export const paths = (configDir: string) => ({
-  plugin: win32.join(configDir, "plugins", `${NAME}.js`),
-  tuiDir: win32.join(configDir, "tui-plugins", NAME),
-  tuiFile: win32.join(configDir, "tui-plugins", NAME, "tui.tsx"),
+  opencodeJson: win32.join(configDir, "opencode.json"),
+  opencodeJsonc: win32.join(configDir, "opencode.jsonc"),
   cliJson: win32.join(configDir, "cli.json"),
   tuiJson: win32.join(configDir, "tui.json"),
-  v1TuiFile: win32.join(configDir, "tui-plugins", `${NAME}.tsx`),
-  legacyPlugin: win32.join(configDir, "plugins", LEGACY.pluginFile),
-  legacyTuiFile: win32.join(configDir, "tui-plugins", LEGACY.tuiFile),
+  legacyFiles: [
+    win32.join(configDir, "plugins", `${NAME}.js`),
+    win32.join(configDir, "plugins", LEGACY.pluginFile),
+    win32.join(configDir, "tui-plugins", `${NAME}.tsx`),
+    win32.join(configDir, "tui-plugins", LEGACY.tuiFile),
+    win32.join(configDir, "tui-plugins", NAME),
+  ],
+  /** TUI registrations written by earlier installs (or copied by OpenCode from tui.json into cli.json). */
+  legacyEntries: [
+    win32.join(configDir, "tui-plugins", NAME),
+    win32.join(configDir, "tui-plugins", `${NAME}.tsx`),
+    win32.join(configDir, "tui-plugins", LEGACY.tuiFile),
+  ],
 });
 
-const fileUrl = (absolutePath: string) => "file:///" + encodeURI(absolutePath.replace(/\\/g, "/"));
-/** The cli.json entry that registers the TUI plugin directory. */
-export const tuiEntry = (configDir: string) => fileUrl(paths(configDir).tuiDir);
-
-type TuiEntry = string | [string, unknown];
+/** Comparable form of a plugin path or file URL: backslashes, no trailing separator, case-insensitive (Windows). */
+function normalizeSpec(spec: string): string {
+  let value = spec.trim();
+  if (/^file:\/\//i.test(value)) {
+    try { value = decodeURIComponent(value.replace(/^file:\/\/\/?/i, "")); } catch { return spec; }
+  }
+  return value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
 const entrySpec = (entry: unknown): string | undefined =>
   typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : undefined;
+const matches = (entry: unknown, targets: string[]) => {
+  const spec = entrySpec(entry);
+  return spec !== undefined && targets.some((target) => normalizeSpec(target) === normalizeSpec(spec));
+};
 
-type PluginList = { file: string; key: string; schema: string };
-const TUI_JSON: PluginList = { file: "tui.json", key: "plugin", schema: "https://opencode.ai/tui.json" };
-const CLI_JSON: PluginList = { file: "cli.json", key: "plugins", schema: "https://opencode.ai/v2/cli.json" };
+type Parsed = { root: Node; list?: Node };
+/** Parses JSON/JSONC and locates `key`. Throws when the file is not an object or `key` is not a list. */
+function parseConfig(raw: string, file: string, key: string): Parsed {
+  const errors: ParseError[] = [];
+  const root = parseTree(raw, errors, { allowTrailingComma: true, disallowComments: false });
+  if (errors.length > 0 || !root || root.type !== "object") throw new Error(`${file} could not be parsed as JSON/JSONC`);
+  const property = root.children?.find((child) => child.children?.[0]?.value === key);
+  const list = property?.children?.[1];
+  if (list && list.type !== "array") throw new Error(`${file} "${key}" is not a list`);
+  return { root, list };
+}
+const nodeValue = (node: Node): unknown =>
+  node.type === "array" ? (node.children ?? []).map(nodeValue)
+    : node.type === "object" ? Object.fromEntries((node.children ?? []).map((p) => [p.children![0]!.value, nodeValue(p.children![1]!)]))
+      : node.value;
+const eolOf = (raw: string) => (raw.includes("\r\n") ? "\r\n" : "\n");
+const lineStart = (raw: string, offset: number) => raw.lastIndexOf("\n", offset - 1) + 1;
+const splice = (raw: string, start: number, end: number, text = "") => raw.slice(0, start) + text + raw.slice(end);
 
-/** Adds or removes one plugin entry in a plugin list, preserving everything else. Throws on unparsable input. */
-function updatePluginList(list: PluginList, raw: string | undefined, entry: string, add: boolean): string {
-  let config: Record<string, unknown>;
-  if (raw === undefined) {
-    config = { $schema: list.schema };
-  } else {
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
-      config = parsed as Record<string, unknown>;
-    } catch {
-      throw new Error(`${list.file} is not plain JSON (comments or syntax errors); add the plugin entry manually`);
-    }
+/** Appends `entry` to the `key` list, touching only the inserted text (comments and layout are kept). */
+function appendEntry(raw: string, parsed: Parsed, key: string, entry: string): string {
+  const value = JSON.stringify(entry);
+  const eol = eolOf(raw);
+  const { list } = parsed;
+  if (!list) {
+    return applyEdits(raw, modify(raw, [key], [entry], { formattingOptions: { insertSpaces: true, tabSize: 2, eol } }));
   }
-  const current: TuiEntry[] = Array.isArray(config[list.key]) ? (config[list.key] as TuiEntry[]) : [];
-  const without = current.filter((item) => entrySpec(item) !== entry);
-  const plugin = add ? [...without, entry] : without;
-  const next: Record<string, unknown> = { ...config };
-  if (plugin.length > 0 || list.key in config) next[list.key] = plugin;
-  return JSON.stringify(next, null, 2) + "\n";
+  const items = list.children ?? [];
+  if (items.length === 0) return splice(raw, list.offset, list.offset + list.length, `[${value}]`);
+  const last = items[items.length - 1]!;
+  const end = last.offset + last.length;
+  const before = raw.slice(lineStart(raw, last.offset), last.offset);
+  if (raw.slice(list.offset + 1, items[0]!.offset).includes("\n") && before.trim() === "") {
+    // One entry per line: add a new line after the last entry, keeping a trailing comment on its own entry.
+    const newline = raw.indexOf("\n", end);
+    const tail = raw.slice(end, newline < 0 ? list.offset + list.length : newline).replace(/\r$/, "");
+    const comment = tail.search(/\/[/*]/);
+    if (comment < 0) return splice(raw, end, end, `,${eol}${before}${value}`);
+    const hasComma = tail.slice(0, comment).includes(",");
+    const at = end + tail.length;
+    return splice(splice(raw, at, at, `${eol}${before}${value}`), end, end, hasComma ? "" : ",");
+  }
+  return splice(raw, end, end, `, ${value}`);
 }
 
-/** Adds or removes one plugin entry in the V1 tui.json, preserving everything else. Throws on unparsable input. */
-export const updateTuiConfig = (raw: string | undefined, entry: string, add: boolean) => updatePluginList(TUI_JSON, raw, entry, add);
-/** Adds or removes one plugin entry in the V2 cli.json `plugins` list. Throws on unparsable input. */
-export const updateCliConfig = (raw: string | undefined, entry: string, add: boolean) => updatePluginList(CLI_JSON, raw, entry, add);
-
-/** Removes pre-rename and V1-layout TUI loaders so OpenCode never loads two copies. Returns whether anything was removed. */
-function removeLegacy(fs: InstallFs, p: ReturnType<typeof paths>): boolean {
-  let removed = false;
-  for (const file of [p.legacyPlugin, p.legacyTuiFile, p.v1TuiFile]) {
-    if (fs.exists(file)) { fs.remove(file); removed = true; }
+/** Removes one list item, deleting its whole line when it sits alone on one, and keeps the list valid JSON. */
+function removeItem(raw: string, items: Node[], index: number): string {
+  const item = items[index]!;
+  const end = item.offset + item.length;
+  const start = lineStart(raw, item.offset);
+  const newline = raw.indexOf("\n", end);
+  const ownLine = raw.slice(start, item.offset).trim() === "" && newline >= 0 && /^\s*,?\s*$/.test(raw.slice(end, newline));
+  if (ownLine) {
+    let next = splice(raw, start, newline + 1);
+    const prev = items[index - 1];
+    if (index === items.length - 1 && prev && !/^\s*,/.test(raw.slice(end))) {
+      // The removed item was last without a trailing comma: drop the comma it left on the previous item.
+      const prevEnd = prev.offset + prev.length;
+      const comma = next.slice(prevEnd).match(/^\s*,/);
+      if (comma) next = splice(next, prevEnd + comma[0].length - 1, prevEnd + comma[0].length);
+    }
+    return next;
   }
-  const raw = fs.read(p.tuiJson);
-  if (raw !== undefined) {
+  if (index > 0) return splice(raw, items[index - 1]!.offset + items[index - 1]!.length, end);
+  if (items.length > 1) return splice(raw, item.offset, items[1]!.offset);
+  const comma = raw.slice(end).match(/^\s*,/);
+  return splice(raw, item.offset, end + (comma ? comma[0].length : 0));
+}
+
+/** Removes every `key` entry matching one of `targets`; returns the input unchanged when none match. Throws on unparsable input. */
+function removeEntries(raw: string, file: string, key: string, targets: string[]): string {
+  let next = raw;
+  for (;;) {
+    const items = parseConfig(next, file, key).list?.children ?? [];
+    let index = items.length - 1;
+    while (index >= 0 && !matches(nodeValue(items[index]!), targets)) index--;
+    if (index < 0) return next;
+    next = removeItem(next, items, index);
+  }
+}
+
+/** The OpenCode config file to register in: opencode.json, or an existing opencode.jsonc when there is no opencode.json. */
+function configFileFor(fs: InstallFs, configDir: string): string {
+  const p = paths(configDir);
+  return !fs.exists(p.opencodeJson) && fs.exists(p.opencodeJsonc) ? p.opencodeJsonc : p.opencodeJson;
+}
+
+/** Removes files and cli.json/tui.json entries left by earlier installs. Unparsable JSON files are left untouched. */
+function removeLegacy(fs: InstallFs, configDir: string): boolean {
+  const p = paths(configDir);
+  let removed = false;
+  for (const path of p.legacyFiles) {
+    if (fs.exists(path)) { fs.remove(path); removed = true; }
+  }
+  for (const [path, key] of [[p.cliJson, "plugins"], [p.tuiJson, "plugin"]] as const) {
+    const raw = fs.read(path);
+    if (raw === undefined) continue;
     try {
-      const next = updateTuiConfig(updateTuiConfig(raw, p.legacyTuiFile, false), p.v1TuiFile, false);
-      if (next !== raw) { fs.write(p.tuiJson, next); removed = true; }
+      const next = removeEntries(raw, win32.basename(path), key, p.legacyEntries);
+      if (next !== raw) { fs.write(path, next); removed = true; }
     } catch {
-      // A tui.json we cannot parse is left untouched.
+      // A file we cannot parse is left untouched.
     }
   }
   return removed;
 }
 
-export function install(options: InstallOptions & { tui: boolean }): InstallResult {
+/** Registers the checkout in opencode.json `plugins` (idempotent) and removes earlier install artifacts. Throws, changing nothing, when the config cannot be edited safely. */
+export function install(options: InstallOptions): InstallResult {
+  const { fs, configDir, repoRoot } = options;
+  const configFile = configFileFor(fs, configDir);
+  const file = win32.basename(configFile);
+  const raw = fs.read(configFile);
+  let next: string;
+  if (raw === undefined) {
+    next = JSON.stringify({ plugins: [repoRoot] }, null, 2) + "\n";
+  } else {
+    let parsed: Parsed;
+    try {
+      parsed = parseConfig(raw, file, "plugins");
+    } catch (error) {
+      throw new Error(`${error instanceof Error ? error.message : String(error)}; add "${repoRoot}" to its "plugins" list manually`);
+    }
+    const registered = (parsed.list?.children ?? []).some((item) => matches(nodeValue(item), [repoRoot]));
+    next = registered ? raw : appendEntry(raw, parsed, "plugins", repoRoot);
+  }
+  const changed = next !== raw;
+  if (changed) fs.write(configFile, next);
+  return { configFile, entry: repoRoot, changed, removedLegacy: removeLegacy(fs, configDir) };
+}
+
+/** Removes the checkout from opencode.json/opencode.jsonc `plugins` and earlier install artifacts; other entries stay. */
+export function uninstall(options: InstallOptions): UninstallResult {
   const { fs, configDir, repoRoot } = options;
   const p = paths(configDir);
-  const warnings: string[] = [];
-  // The V2 loader requires a default `{ id, setup }` export.
-  const loader = `export { default } from "${fileUrl(win32.join(repoRoot, "src", "opencode-v2.ts"))}";\n`;
-  if (fs.read(p.plugin) !== loader) fs.write(p.plugin, loader);
-  const result: InstallResult = { plugin: p.plugin, tui: false, warnings, removedLegacy: removeLegacy(fs, p) };
-  if (!options.tui) return result;
-
-  let tuiSource = options.tuiTemplate;
-  for (const module of ["config", "repeat-ui", "rpc"])
-    tuiSource = tuiSource.split(`"../src/${module}"`).join(`"${fileUrl(win32.join(repoRoot, "src", `${module}.ts`))}"`);
-  try {
-    // OpenCode's V2 migration copies tui.json entries into cli.json, including the V1 file path.
-    const nextJson = updateCliConfig(updateCliConfig(fs.read(p.cliJson), p.v1TuiFile, false), tuiEntry(configDir), true);
-    // Validate the config before touching anything else, so a failure leaves no half-installed TUI.
-    if (fs.read(p.tuiFile) !== tuiSource) fs.write(p.tuiFile, tuiSource);
-    if (fs.read(p.cliJson) !== nextJson) fs.write(p.cliJson, nextJson);
-    result.tui = true;
-    result.tuiFile = p.tuiFile;
-  } catch (error) {
-    warnings.push(error instanceof Error ? error.message : String(error));
+  const result: UninstallResult = { removed: [], removedLegacy: false, warnings: [] };
+  for (const configFile of [p.opencodeJson, p.opencodeJsonc]) {
+    const raw = fs.read(configFile);
+    if (raw === undefined) continue;
+    try {
+      const next = removeEntries(raw, win32.basename(configFile), "plugins", [repoRoot]);
+      if (next !== raw) { fs.write(configFile, next); result.removed.push(configFile); }
+    } catch (error) {
+      result.warnings.push(`${error instanceof Error ? error.message : String(error)}; remove "${repoRoot}" from its "plugins" list manually`);
+    }
   }
+  result.removedLegacy = removeLegacy(fs, configDir);
   return result;
 }
 
-export function uninstall(options: Omit<InstallOptions, "repoRoot" | "tuiTemplate"> & Partial<InstallOptions>): void {
-  const { fs, configDir } = options;
+export function inspectInstall(options: InstallOptions): InstallState {
+  const { fs, configDir, repoRoot } = options;
   const p = paths(configDir);
-  removeLegacy(fs, p);
-  if (fs.exists(p.plugin)) fs.remove(p.plugin);
-  if (fs.exists(p.tuiFile)) fs.remove(p.tuiFile);
-  const raw = fs.read(p.cliJson);
-  if (raw !== undefined) {
+  const legacy = p.legacyFiles.some((path) => fs.exists(path));
+  for (const configFile of [p.opencodeJson, p.opencodeJsonc]) {
+    const raw = fs.read(configFile);
+    if (raw === undefined) continue;
     try {
-      const next = updateCliConfig(raw, tuiEntry(configDir), false);
-      if (next !== raw) fs.write(p.cliJson, next);
-    } catch {
-      // Leave a config we cannot parse untouched.
-    }
+      const items = parseConfig(raw, configFile, "plugins").list?.children ?? [];
+      if (items.some((item) => matches(nodeValue(item), [repoRoot]))) return { registered: true, configFile, legacy };
+    } catch {}
   }
-}
-
-export function inspectInstall(options: Omit<InstallOptions, "repoRoot" | "tuiTemplate"> & Partial<InstallOptions>): InstallState {
-  const { fs, configDir } = options;
-  const p = paths(configDir);
-  let tuiRegistered = false;
-  try {
-    const parsed = JSON.parse(fs.read(p.cliJson) ?? "{}");
-    tuiRegistered = Array.isArray(parsed.plugins) && parsed.plugins.some((item: unknown) => entrySpec(item) === tuiEntry(configDir));
-  } catch {}
-  return { plugin: fs.exists(p.plugin), tuiFile: fs.exists(p.tuiFile), tuiRegistered };
+  return { registered: false, legacy };
 }

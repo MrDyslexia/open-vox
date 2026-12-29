@@ -27,7 +27,6 @@ export type CliDeps = {
   installFs: InstallFs;
   configDir: string;
   repoRoot: string;
-  tuiTemplate: string | (() => string);
   exists: (path: string) => boolean;
   env: Record<string, string | undefined>;
   platform?: string;
@@ -46,8 +45,8 @@ const ENGINES: readonly EngineName[] = ["auto", "kokoro", "piper", "sapi"];
 export const HELP = `Usage: open-vox <command>
 
 Setup
-  install [--no-tui] [--config-dir <dir>]   Register the plugin (and the sidebar block) in OpenCode
-  uninstall [--config-dir <dir>]            Remove the plugin and the sidebar block
+  install [--config-dir <dir>]              Add this checkout to OpenCode's opencode.json "plugins" (server + sidebar)
+  uninstall [--config-dir <dir>]            Remove that entry and files left by older installs
   setup kokoro|piper                        Download a local neural voice engine
   setup narration                           Explicit pinned local LID + isolated CPU environment (~2 GB estimate)
   setup narration-onnx --lid-source <dir>   Explicit ONNX FP32 LID (~709 MB, local source, no torch); does not activate it
@@ -72,6 +71,7 @@ Tone defaults to off. Blend weight can also change duration; it is not a speed c
 `;
 
 const usage = (deps: CliDeps, message: string): number => { deps.err(message); return 2; };
+const LEGACY_REMOVED = "Removed old plugin files (agentvoz, the OpenCode 1.x sidebar layout or copied loaders) and their cli.json/tui.json entries.";
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
@@ -97,15 +97,15 @@ function check(label: string, level: "OK" | "WARN" | "FAIL" | "INFO", detail: st
 async function doctor(deps: CliDeps): Promise<number> {
   const home = appHome(deps.env);
   const platform = deps.platform ?? process.platform;
-  const state = inspectInstall({ fs: deps.installFs, configDir: deps.configDir });
+  const state = inspectInstall({ fs: deps.installFs, configDir: deps.configDir, repoRoot: deps.repoRoot });
   const kokoro = resolveKokoro(home, deps.env, deps.exists);
   const piper = resolvePiper(home, deps.env, deps.exists);
   const narration = await deps.narrationStatus?.(home) ?? { ready: false, code: "missing-managed-environment" };
   const results = [
     check("Platform", platform === "win32" ? "OK" : "FAIL", platform === "win32" ? "Windows" : `${platform} is not supported (Windows only)`),
     check("OpenCode config", deps.exists(deps.configDir) ? "OK" : "FAIL", deps.configDir),
-    check("Server plugin", state.plugin ? "OK" : "FAIL", state.plugin ? "installed" : "missing; run: open-vox install"),
-    check("Sidebar block", state.tuiFile && state.tuiRegistered ? "OK" : "WARN", state.tuiFile && state.tuiRegistered ? "installed" : "not installed; run: open-vox install"),
+    check("OpenCode plugin", state.registered ? "OK" : "FAIL", state.registered ? `registered in ${state.configFile} (server and sidebar)` : "not registered; run: open-vox install"),
+    ...(state.legacy ? [check("Old install files", "WARN", "present; run: open-vox install")] : []),
     check("Kokoro engine", kokoro ? "OK" : "WARN", kokoro ? "ready" : "not set up; run: open-vox setup kokoro"),
     check("Contextual narration", narration.ready && kokoro ? "OK" : "WARN",
       narration.ready && kokoro ? "verified local assets/dependencies (not listening certification)" : `degraded: ${kokoro ? narration.code : "missing-kokoro-assets"}; dictionary/base fallback only; run: open-vox setup narration`),
@@ -130,7 +130,7 @@ async function doctor(deps: CliDeps): Promise<number> {
 
 function status(deps: CliDeps): void {
   const config = deps.readConfig();
-  const state = inspectInstall({ fs: deps.installFs, configDir: deps.configDir });
+  const state = inspectInstall({ fs: deps.installFs, configDir: deps.configDir, repoRoot: deps.repoRoot });
   deps.out(`voices: es: ${config.voices.es}, en: ${config.voices.en}`);
   for (const language of ["es", "en"] as const) deps.out(`tone ${toneSetting(config, language)}`);
   deps.out(`speed: ${config.speed}`);
@@ -138,8 +138,7 @@ function status(deps: CliDeps): void {
   deps.out(`narration language: ${config.narrationLanguage}`);
   deps.out(`narration backend: ${config.narrationBackend}`);
   deps.out(`runtime profile: ${config.runtimeProfile}`);
-  deps.out(`plugin: ${state.plugin ? "installed" : "not installed"}`);
-  deps.out(`sidebar block: ${state.tuiFile && state.tuiRegistered ? "installed" : "not installed"}`);
+  deps.out(`plugin: ${state.registered ? `installed (${state.configFile})` : "not installed"}`);
   deps.out(`config file: ${deps.configPath}`);
 }
 
@@ -261,28 +260,39 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
 
     case "install": {
       const configDir = flag(args, "--config-dir") ?? deps.configDir;
-      const template = typeof deps.tuiTemplate === "function" ? deps.tuiTemplate() : deps.tuiTemplate;
-      const wantTui = !args.includes("--no-tui");
+      if (args.includes("--no-tui")) {
+        return usage(deps, '--no-tui is no longer supported: one "plugins" entry loads both the server plugin and the sidebar block.');
+      }
       try {
         const moved = deps.migrateHome();
         if (moved) deps.out(`Moved your data (settings, models, voices) from ${moved.from} to ${moved.to}.`);
       } catch (error) {
         deps.err(`Warning: could not move the old data folder: ${error instanceof Error ? error.message : String(error)}`);
       }
-      const result = install({ fs: deps.installFs, configDir, repoRoot: deps.repoRoot, tuiTemplate: template, tui: wantTui });
-      if (result.removedLegacy) deps.out("Removed old plugin files (agentvoz or the OpenCode 1.x sidebar layout).");
-      deps.out(`Installed plugin: ${result.plugin}`);
-      if (wantTui) deps.out(result.tui ? `Installed sidebar block: ${result.tuiFile}` : "Sidebar block NOT installed.");
-      for (const warning of result.warnings) deps.err(`Warning: ${warning}`);
+      let result: ReturnType<typeof install>;
+      try {
+        result = install({ fs: deps.installFs, configDir, repoRoot: deps.repoRoot });
+      } catch (error) {
+        deps.err(`Could not register the plugin: ${error instanceof Error ? error.message : String(error)}`);
+        return 1;
+      }
+      if (result.removedLegacy) deps.out(LEGACY_REMOVED);
+      if (result.changed) {
+        deps.out(`Registered ${result.entry} in ${result.configFile} "plugins" (server plugin and sidebar block).`);
+        deps.out("OpenCode loads it from this checkout: keep it in place and its dependencies installed (bun install).");
+      } else deps.out(`Already registered in ${result.configFile}.`);
       deps.out("Restart OpenCode to load the changes.");
-      return wantTui && !result.tui ? 1 : 0;
+      return 0;
     }
     case "uninstall": {
       const configDir = flag(args, "--config-dir") ?? deps.configDir;
-      uninstall({ fs: deps.installFs, configDir });
-      deps.out("Removed the plugin and the sidebar block. Your settings and downloaded voices were kept.");
-      deps.out("Restart OpenCode to unload them.");
-      return 0;
+      const result = uninstall({ fs: deps.installFs, configDir, repoRoot: deps.repoRoot });
+      if (result.removedLegacy) deps.out(LEGACY_REMOVED);
+      for (const warning of result.warnings) deps.err(`Warning: ${warning}`);
+      const kept = "Your settings and downloaded voices were kept.";
+      deps.out(result.removed.length > 0 ? `Removed the plugin from ${result.removed.join(" and ")}. ${kept}` : `open-vox was not registered in ${configDir}. ${kept}`);
+      if (result.removed.length > 0 || result.removedLegacy) deps.out("Restart OpenCode to unload it.");
+      return result.warnings.length > 0 ? 1 : 0;
     }
 
     case "setup": {
@@ -326,7 +336,8 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
 const nodeInstallFs: InstallFs = {
   read: (path) => { try { return readFileSync(path, "utf8"); } catch { return undefined; } },
   write: (path, data) => { mkdirSync(win32.dirname(path), { recursive: true }); writeFileSync(path, data, "utf8"); },
-  remove: (path) => { rmSync(path, { force: true }); },
+  // Only called with the fixed open-vox legacy paths under the OpenCode config dir (files or the old TUI directory).
+  remove: (path) => { rmSync(path, { force: true, recursive: true }); },
   exists: (path) => existsSync(path),
 };
 
@@ -343,7 +354,6 @@ export async function main(argv: string[]): Promise<number> {
     installFs: nodeInstallFs,
     configDir: env.OPENCODE_CONFIG_DIR?.trim() || win32.join(homedir(), ".config", "opencode"),
     repoRoot,
-    tuiTemplate: () => readFileSync(win32.join(repoRoot, "tui", "open-vox.tsx"), "utf8"),
     exists: (path) => existsSync(path),
     env,
     gpuStatus: inspectGpuProfile,
