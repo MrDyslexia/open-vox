@@ -19,7 +19,7 @@ Bring the features added on the OpenCode V2 line (`feat/opencode-v2`, tip `0a8a5
 - [x] T0 — Baseline: V1 `bun test` + `bun run typecheck` on `main`; run the `0a8a5ef` test suite in a temp worktree to learn the WIP state of F1–F5 — inline — commit: n/a (evidence L4)
 - [x] T1 — S1 — worker — commit: 39585d9
 - [x] T2 — S2, S3 — worker — commit: 1378ac4
-- [ ] T3 — S4 — worker — commit:
+- [x] T3 — S4 — worker — commit: b226fbb
 - [ ] T4 — S5 — worker — commit:
 - [ ] T5 — S6 — worker — commit:
 - [ ] T6 — S7 — worker — commit:
@@ -35,3 +35,4 @@ Verification per task: `bun test`, `bun run typecheck`; Python tests with the Ko
 - L4 T0 baseline: V1 `1c08cbf`: `bun test` 793 pass / 5 skip / 0 fail, typecheck OK. WIP `0a8a5ef`: `bun test` 934 pass / 0 fail, typecheck OK (WIP is green). Python on V1 with kokoro-venv: 1 pre-existing failure `test_mock_qualification_publishes_only_after_all_evidence_and_preserves_failures`, 5 skipped; not caused by the port — must not get worse.
 - L5 T1 done (39585d9): `src/gpu-runtime.ts` and `src/config.ts` taken whole from `0a8a5ef` (diff was F1-only); tests `test/config.test.ts`, F1 parts of `test/gpu-runtime.test.ts` (F2 cases held back for T2). RED: missing exports `runtimeProfileRefusal`/`inspectGpuRole`; GREEN: `bun test` 797 pass / 5 skip / 0 fail, typecheck OK (parent-verified). Side effect intended by S1: `src/kokoro-engine.ts:269` `selectGpuPython(root, "kokoro", …)` now uses GPU when only Kokoro is qualified. Env note: kokoro-engine/acceptance tests need `tmpdir()/opencode` to exist (pre-existing test fragility; 16 ENOENT in sandbox temps).
 - L6 T2 done (1378ac4): 0a8a5ef F2/F3 was complete (no gaps). Files taken whole from 0a8a5ef (F2/F3-only diffs): `src/narration-runtime.ts`, `src/kokoro-engine.ts`, `scripts/narration_worker.py`, plus F2/F3 tests. Parent-verified: `bun test` 807 tests / 0 fail, typecheck OK, Python 287 run with only the known `test_mock_qualification…` failure (worker: passes when TMP points to the system temp → likely temp-dir fragility, not a defect). README CUDA13 section (README.md:243-247, ONNX requirement) deferred to T4 so docs match the CLI change. Runtime: cuda13+torch now runs Kokoro on GPU; planned utterances spawn one CPU `--resolve-plan` subprocess each — real-GPU behaviour verified only in T7.
+- L7 T3 done (b226fbb): `src/setup-gpu.ts` whole from 0a8a5ef; from `src/cli.ts` only the `--kokoro-only` option/help/usage/dispatch (V1 `install --no-tui` kept). Usage message is now `Usage: open-vox setup kokoro|piper|narration|gpu [--kokoro-only]`. Parent-verified: `bun test` 811 tests / 0 fail, typecheck OK, `setup gpu --bogus` → usage + exit 2.
