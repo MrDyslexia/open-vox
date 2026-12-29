@@ -140,6 +140,44 @@ describe("kokoro engine", () => {
     }
     expect(calls[1]!.args).toContain("--lid-dir"); expect(calls[0]!.args).not.toContain("--plan-json");
   });
+  test("planned Torch LID resolves once on CPU, then persistent Kokoro worker synthesizes on GPU", async () => {
+    const children: { requests: any[]; args: string[] }[] = [];
+    const resolver: string[] = [];
+    const envelope = { resolvedSchemaVersion: 1, synthesisReady: true, diagnostics: [] };
+    const engine = kokoroEngine({ python: "cpu-default", script: "worker.py", modelPath: "model", voicesPath: "voices",
+      appHome: "C:\\home", voices: { es: "em_alex", en: "af_heart" }, speed: 1, tmpDir: "tmp", unlink() {},
+      narrationRuntime: () => ({ backend: "torch", python: "cpu-lid-python", kokoroPython: "gpu-kokoro-python", lidManifest: "manifest" }),
+      resolvePlanForGpu: async (command, args, input, signal) => {
+        resolver.push(command, ...args, input);
+        expect(signal.aborted).toBe(false);
+        return envelope;
+      },
+      worker: { spawn: (_cmd, args) => {
+        const c = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
+          kill(): boolean { queueMicrotask(() => c.emit("close", 1)); return true; } });
+        const identity = { v: 1, owner: args[args.indexOf("--owner") + 1], generation: args[args.indexOf("--generation") + 1] };
+        const requests: any[] = []; children.push({ requests, args });
+        c.stdin.on("data", raw => { const r = JSON.parse(raw.toString()); requests.push(r);
+          queueMicrotask(() => c.stdout.write(JSON.stringify({ ...identity, type: "result", request: r.request,
+            code: 0, diagnostics: ["kokoro-onnx-provider-cuda"] }) + "\n")); });
+        queueMicrotask(() => c.stdout.write(JSON.stringify({ ...identity, type: "ready" }) + "\n"));
+        return c as WorkerChild;
+      } },
+      run: () => { throw Error("unexpected direct runner"); },
+    });
+    const plan = createNarrationPlan("Text for language detection", "es");
+    expect(await engine.synthesizePlan!(plan, "out.wav").exited).toBe(0);
+    expect(resolver[0]).toBe("cpu-lid-python");
+    expect(resolver).toContain("--resolve-plan");
+    expect(resolver.at(-1)).toBe(JSON.stringify(plan));
+    expect(children).toHaveLength(1);
+    expect(children[0]!.args[0]).toBe("-B");
+    expect(children[0]!.args).toContain("--lid-backend");
+    expect(children[0]!.args[children[0]!.args.indexOf("--lid-backend") + 1]).toBe("none");
+    expect(children[0]!.requests[0]).toMatchObject({ mode: "resolved", input: envelope });
+    expect(children[0]!.requests[0].input).not.toEqual(plan);
+    await engine.dispose!();
+  });
   test("retains per-process selected devices for direct and planned helpers without mixing runs", async () => {
     const runner = narrationRunner();
     for (const flags of [[], ["--plan-json"]]) {

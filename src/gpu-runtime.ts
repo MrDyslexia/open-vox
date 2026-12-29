@@ -56,15 +56,19 @@ function sameMap(a: any, b: Record<string, string>) {
     && Object.entries(b).every(([k, v]) => a[k] === v);
 }
 
-/** Cheap dispatch gate. Full distribution/DLL checks run again in the selected Python worker.
- * Asset stamps bind the qualification to unchanged local files; LID also hashes before loading.
- * These local records are provenance, not signatures against a hostile local administrator.
+export type GpuRoleStatus = { ready: boolean; qualified: boolean; code: string };
+/** Top-level fields keep the V1 meaning (BOTH environments); `lid`/`kokoro` report each role alone. */
+export type GpuProfileStatus = GpuRoleStatus & { lid: GpuRoleStatus; kokoro: GpuRoleStatus };
+
+/** Cheap dispatch gate for ONE environment. Full distribution/DLL checks run again in the selected
+ * Python worker. Asset stamps bind the qualification to unchanged local files; LID also hashes before
+ * loading. These local records are provenance, not signatures against a hostile local administrator.
  */
-export function inspectGpuProfile(home: string, deps: GpuReadDeps = gpuReadDeps): { ready: boolean; qualified: boolean; code: string } {
+export function inspectGpuRole(home: string, role: GpuRole, deps: GpuReadDeps = gpuReadDeps): GpuRoleStatus {
   let ready = false;
   try {
     validateGpuLock(GPU_LOCK);
-    for (const role of ["lid", "kokoro"] as const) {
+    {
       const p = gpuPaths(home, role);
       for (const path of [p.venv, p.python, p.marker]) { deps.assertPath(path); if (!deps.exists(path)) throw Error(); }
       const record = boundedJson(p.marker, deps);
@@ -85,7 +89,7 @@ export function inspectGpuProfile(home: string, deps: GpuReadDeps = gpuReadDeps)
       }
     }
     ready = true;
-    for (const role of ["lid", "kokoro"] as const) {
+    {
       const p = gpuPaths(home, role), q = boundedJson(p.qualification, deps);
       const identity = boundedJson(p.marker, deps);
       if (q.schemaVersion !== 1 || q.qualified !== true || JSON.stringify(q.identity) !== JSON.stringify(identity)
@@ -122,6 +126,14 @@ export function inspectGpuProfile(home: string, deps: GpuReadDeps = gpuReadDeps)
   } catch { return { ready, qualified: false, code: ready ? "gpu-profile-unqualified" : "gpu-dependencies-unavailable" }; }
 }
 
+/** Both environments (V1 aggregate: ready/qualified only when BOTH are) plus each role's own status. */
+export function inspectGpuProfile(home: string, deps: GpuReadDeps = gpuReadDeps): GpuProfileStatus {
+  const lid = inspectGpuRole(home, "lid", deps), kokoro = inspectGpuRole(home, "kokoro", deps);
+  const ready = lid.ready && kokoro.ready, qualified = lid.qualified && kokoro.qualified;
+  return { ready, qualified, code: qualified ? "qualified-cuda13" : ready ? "gpu-profile-unqualified" : "gpu-dependencies-unavailable", lid, kokoro };
+}
+
+/** cuda13 uses the GPU for every component whose OWN environment is qualified. */
 export function selectGpuPython(home: string, role: GpuRole, profile: RuntimeProfile = "cpu", deps?: GpuReadDeps): string | undefined {
-  return profile === "cuda13" && inspectGpuProfile(home, deps).qualified ? gpuPaths(home, role).python : undefined;
+  return profile === "cuda13" && inspectGpuRole(home, role, deps).qualified ? gpuPaths(home, role).python : undefined;
 }

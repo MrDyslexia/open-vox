@@ -6,7 +6,7 @@ import { defaultKokoroEngine } from "./kokoro-engine";
 import { defaultPiperEngine } from "./piper-engine";
 import { appHome, configPath, createConfigReader, readConfig, runtimeProfileRefusal, writeRuntimeProfile,
   type Config, type ConfigReader, type GpuQualification } from "./config";
-import { inspectGpuProfile } from "./gpu-runtime";
+import { inspectGpuRole } from "./gpu-runtime";
 import { createSpeechSink, sapiEngine, type Engine, type SpeechSink, type SpeechSinkOptions } from "./speech-sink";
 import { createPlayer } from "./player";
 import { AudioCache, type AudioStore } from "./audio-cache";
@@ -322,6 +322,7 @@ export type RuntimeProfileControl = {
  */
 export function createRuntimeProfileControl(options: {
   config: () => Config;
+  /** Kokoro GPU environment status: the only qualification cuda13 requires. */
   gpuStatus: () => GpuQualification;
   write: (profile: RuntimeProfile) => void;
   invalidate?: () => void;
@@ -341,12 +342,12 @@ export function createRuntimeProfileControl(options: {
   return {
     status() {
       const config = options.config();
-      const refusal = runtimeProfileRefusal("cuda13", config, recent);
+      const refusal = runtimeProfileRefusal("cuda13", recent);
       return { runtimeProfile: config.runtimeProfile, gpuAvailable: !refusal, ...(refusal ? { gpuReason: refusal } : {}) };
     },
     set(profile) {
       const config = options.config();
-      const refusal = runtimeProfileRefusal(profile, config, inspect);
+      const refusal = runtimeProfileRefusal(profile, inspect);
       if (refusal) { options.log?.(`runtime profile ${profile} refused: ${refusal}`); return refusal; }
       if (config.runtimeProfile === profile) return undefined;
       try { options.write(profile); }
@@ -632,7 +633,7 @@ export function createPluginHooks(client: Client, directory: string, publish: (c
     },
   } : client;
   const profile = createRuntimeProfileControl({ config, invalidate: () => config.invalidate(), log,
-    gpuStatus: () => inspectGpuProfile(appHome(process.env)),
+    gpuStatus: () => inspectGpuRole(appHome(process.env), "kokoro"),
     write: (next) => { writeRuntimeProfile(next, configPath(process.env)); } });
   const hooks = createOpenVox(traced, directory, withPause(logged, isPaused, pause.isEnabled), pause, {
     instance: cache?.instance,

@@ -191,6 +191,46 @@ w.serve(types.SimpleNamespace(owner={OWNER!r}, generation={GENERATION!r}, lid_ba
             with self.subTest(change=change), self.assertRaises(ValueError):
                 worker.validate_request({**valid, **change}, OWNER, GENERATION)
 
+    def test_resolved_envelope_request_is_an_allowlisted_worker_mode(self):
+        valid = request(Path('unused'), mode='resolved', input={'resolvedSchemaVersion': 1})
+        self.assertEqual(worker.validate_request(valid, OWNER, GENERATION), valid)
+        for value in ('text', [], None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                worker.validate_request({**valid, 'input': value}, OWNER, GENERATION)
+
+    def test_kokoro_only_worker_does_not_build_or_load_a_lid_detector(self):
+        config = args(SCRATCH)
+        config.lid_backend = 'none'
+        build_detector, load_kokoro, probe_runtime = Mock(), Mock(return_value=(Mock(), 'kokoro-onnx-provider-cuda')), Mock()
+        models = worker.Models(config, Mock(), (build_detector, load_kokoro, probe_runtime))
+        self.assertIsNone(models.detector)
+        build_detector.assert_not_called()
+        load_kokoro.assert_called_once_with(config.model, config.voices, probe_runtime.return_value)
+        probe_runtime.assert_called_once_with(include_torch=False)
+
+    def test_resolve_plan_cli_returns_only_a_validated_envelope_without_loading_kokoro(self):
+        plan = {'outcome': 'complete', 'blocks': []}
+        envelope = {'resolvedSchemaVersion': 1, 'synthesisReady': True, 'diagnostics': []}
+        synthesis = types.ModuleType('narration_synthesis')
+        synthesis.load_plan = Mock(return_value=plan)
+        synthesis.validate_envelope = Mock(return_value=envelope)
+        resolver = types.ModuleType('narration_resolver')
+        resolver.resolve_plan = Mock(return_value=envelope)
+        build_detector, load_kokoro, probe_runtime = Mock(return_value='detector'), Mock(), Mock(return_value='cpu')
+        stdin, stdout = io.BytesIO(b'{"private":"text"}'), io.BytesIO()
+        config = args(SCRATCH)
+        with patch.dict(sys.modules, {'narration_synthesis': synthesis, 'narration_resolver': resolver}), \
+                patch.object(worker, 'preimport_sdk', return_value=(build_detector, load_kokoro, probe_runtime)):
+            code = worker.resolve_plan_cli(['--app-home', 'fixed-home', '--lid-manifest', 'fixed-manifest',
+                                            '--lid-backend', 'torch'], stdin, stdout)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue()), envelope)
+        synthesis.load_plan.assert_called_once()
+        resolver.resolve_plan.assert_called_once_with(plan, 'detector')
+        build_detector.assert_called_once_with('torch', None, 'fixed-home', 'fixed-manifest', 'cpu')
+        load_kokoro.assert_not_called()
+        probe_runtime.assert_called_once_with(include_torch=True)
+
     def test_reader_eof_and_overflow_use_only_private_termination(self):
         for raw, code in [(b'', 0), (b'no-newline', 2), (b'x' * (worker.REQUEST_BYTES + 1), 2),
                           (b'{}\n{}\n', 2)]:
@@ -362,10 +402,11 @@ class ModelTests(unittest.TestCase):
         sf = types.ModuleType('soundfile'); sf.write = Mock(side_effect=lambda out, *a, **kw: out.write(b'RIFF-fake'))
         synthesis = types.ModuleType('narration_synthesis')
         synthesis.load_plan = Mock(side_effect=lambda stream: json.load(stream))
+        synthesis.validate_envelope = Mock(side_effect=lambda value: value)
         synthesis.raw_phonemizer = Mock(return_value='phonemizer')
         synthesis.synthesize_envelope = Mock(side_effect=lambda resolved, k, v, s, out, *a, **kw: out.write(b'RIFF-plan'))
         resolver = types.ModuleType('narration_resolver')
-        resolver.resolve_plan = Mock(return_value={'diagnostics': []})
+        resolver.resolve_plan = Mock(return_value={'diagnostics': [], 'structuralPlan': {'outcome': 'complete'}})
         modules = {'kokoro_say': helper, 'runtime_device': runtime, 'soundfile': sf,
                    'narration_synthesis': synthesis, 'narration_resolver': resolver}
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory, patch.dict(sys.modules, modules):
@@ -377,10 +418,12 @@ class ModelTests(unittest.TestCase):
             a = request(root)
             b = request(root, mode='plan', input={'outcome': 'complete', 'private': 'different'},
                         voice='af_heart', speed=1.2, lang='en-gb')
-            for r in [a, b]:
+            c = request(root, mode='resolved', input={'diagnostics': [], 'structuralPlan': {'outcome': 'complete'}},
+                        voice='af_heart', lang='en-gb')
+            for r in [a, b, c]:
                 stages = []
                 result = worker.process_request(models, r, config, stages.append)
-                self.assertEqual(stages, ['synthesis'] if r['mode'] == 'text' else ['lid-resolve', 'synthesis'])
+                self.assertEqual(stages, ['synthesis'] if r['mode'] != 'plan' else ['lid-resolve', 'synthesis'])
                 self.assertEqual(result['request'], r['request']); self.assertEqual(result['code'], 0)
                 self.assertTrue(Path(r['output']).read_bytes().startswith(b'RIFF'))
             helper.load_kokoro.assert_called_once_with('fixed-model', 'fixed-voices', 'candidate')
@@ -391,7 +434,8 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(models.counters['kokoroLoads'], 1)
             self.assertIsNone(models.counters['lidLoads'])
             self.assertEqual(kokoro.create.call_count, 1)
-            self.assertEqual(synthesis.synthesize_envelope.call_count, 1)
+            self.assertEqual(synthesis.synthesize_envelope.call_count, 2)
+            self.assertEqual(synthesis.validate_envelope.call_args.args, ({'diagnostics': [], 'structuralPlan': {'outcome': 'complete'}},))
             self.assertEqual(synthesis.raw_phonemizer.call_args.args, (kokoro, 'en-gb'))
 
 

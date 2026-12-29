@@ -11,15 +11,17 @@ import { selectGpuPython, type RuntimeProfile, type GpuReadDeps } from "./gpu-ru
  */
 export type NarrationRuntime = {
   backend: NarrationBackend;
+  /** CPU/ONNX interpreter that resolves the plan, or the shared interpreter when one is enough. */
   python: string;
   lidManifest: string;
   /** Present only for the onnx tuple: the absolute managed model directory. */
   lidDirectory?: string;
+  /** Separate Kokoro interpreter; when present, resolve the LID plan here first, then synthesize. */
+  kokoroPython?: string;
 };
 
 /** Bounded, prose-free code reported when onnx was selected but its environment is not ready. */
 export const ONNX_FALLBACK_DIAGNOSTIC = "onnx-backend-unavailable";
-
 export type RuntimeDeps = {
   exists: (path: string) => boolean;
   read: (path: string) => string;
@@ -49,9 +51,8 @@ export function resolveNarrationRuntime(options: {
   onDiagnostic?: (code: string) => void;
 } & Partial<RuntimeDeps>): NarrationRuntime {
   const deps: RuntimeDeps = { exists: options.exists ?? nodeDeps.exists, read: options.read ?? nodeDeps.read, assertPath: options.assertPath };
-  if (options.profile === "cuda13" && options.backend !== "onnx") {
-    try { options.onDiagnostic?.("gpu-profile-requires-onnx"); } catch {}
-  }
+  const report = (code: string) => { try { options.onDiagnostic?.(code); } catch {} };
+  // cuda13 uses the GPU for every component whose own environment is qualified.
   if (options.backend === "onnx") {
     if (options.profile === "cuda13") {
       const python = selectGpuPython(options.root, "lid", options.profile, options.gpuDeps);
@@ -59,14 +60,25 @@ export function resolveNarrationRuntime(options: {
       try { options.onDiagnostic?.("gpu-profile-unavailable"); } catch {}
     }
     const tuple = onnxTuple(options.root, deps);
-    if (tuple) return tuple;
+    if (tuple) {
+      const kokoroPython = options.profile === "cuda13" ? selectGpuPython(options.root, "kokoro", options.profile, options.gpuDeps) : undefined;
+      return kokoroPython ? { ...tuple, kokoroPython } : tuple;
+    }
     try { options.onDiagnostic?.(ONNX_FALLBACK_DIAGNOSTIC); } catch {}
   }
-  return {
-    backend: "torch",
-    python: resolveNarrationPython(options.root, deps.exists, deps.read) ?? options.fallbackPython,
-    lidManifest: LID_MANIFEST_PATH,
-  };
+  const torchPython = resolveNarrationPython(options.root, deps.exists, deps.read);
+  if (options.profile === "cuda13") {
+    const kokoroPython = selectGpuPython(options.root, "kokoro", options.profile, options.gpuDeps);
+    if (torchPython) return kokoroPython
+      ? { backend: "torch", python: torchPython, kokoroPython, lidManifest: LID_MANIFEST_PATH }
+      : { backend: "torch", python: torchPython, lidManifest: LID_MANIFEST_PATH };
+    else {
+      // Without a ready Torch LID env the CPU fallback (Kokoro venv) has no LID either: nothing is lost.
+      if (kokoroPython) return { backend: "torch", python: kokoroPython, lidManifest: LID_MANIFEST_PATH };
+      report("gpu-profile-unavailable");
+    }
+  }
+  return { backend: "torch", python: torchPython ?? options.fallbackPython, lidManifest: LID_MANIFEST_PATH };
 }
 
 /**

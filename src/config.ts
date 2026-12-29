@@ -162,21 +162,22 @@ export function writeRuntimeProfile(profile: RuntimeProfile, path: string = conf
   return parseConfig(next);
 }
 
-/** The `inspectGpuProfile` result subset the profile gate reads. */
+/** The Kokoro GPU environment status (`inspectGpuRole(home, "kokoro")`) the profile gate reads. */
 export type GpuQualification = { qualified: boolean; code: string };
 
 /**
- * Why `profile` cannot be activated now, or undefined when it can. Same rule as
- * `open-vox runtime-profile cuda13`: CPU is always allowed; CUDA13 needs the ONNX backend and
- * both GPU environments qualified. The GPU is inspected only when the backend allows it, and an
- * inspection failure refuses. Callers never write config when this returns a reason.
+ * Why `profile` cannot be activated now, or undefined when it can. Shared by `open-vox
+ * runtime-profile` and the sidebar toggle: CPU is always allowed; CUDA13 needs only the Kokoro GPU
+ * environment qualified, whatever the LID backend. cuda13 then uses the GPU for every component
+ * whose own environment is qualified (the LID only with the onnx backend and its own qualification).
+ * The GPU is inspected only for cuda13, and an inspection failure refuses. Callers never write
+ * config when this returns a reason.
  */
-export function runtimeProfileRefusal(profile: RuntimeProfile, config: Config, gpuStatus: () => GpuQualification): string | undefined {
+export function runtimeProfileRefusal(profile: RuntimeProfile, kokoroGpu: () => GpuQualification): string | undefined {
   if (profile === "cpu") return undefined;
-  if (config.narrationBackend !== "onnx") return "GPU needs the ONNX backend: run open-vox narration-backend onnx";
   let gpu: GpuQualification;
-  try { gpu = gpuStatus(); } catch { gpu = { qualified: false, code: "gpu-status-unavailable" }; }
-  return gpu.qualified === true ? undefined : `GPU not qualified (${gpu.code}): see open-vox doctor`;
+  try { gpu = kokoroGpu(); } catch { gpu = { qualified: false, code: "gpu-status-unavailable" }; }
+  return gpu.qualified === true ? undefined : `Kokoro GPU not qualified (${gpu.code}): see open-vox doctor`;
 }
 
 export type ConfigReader = (() => Config) & { invalidate(): void };
