@@ -329,8 +329,10 @@ rechecks distribution/native hashes and interpreter identity before loading.
 These local records are not signatures against a hostile local administrator.
 
 Activation changes only the raw `runtimeProfile` JSON field, preserving other
-settings, including unknown keys. Roll back explicitly with
-`bun .\src\cli.ts runtime-profile cpu`; keep all environments/assets for inspection.
+settings, including unknown keys. The sidebar **Runtime** chip (see
+[Sidebar block](#sidebar-block)) switches through the same gate and writer. Roll back
+explicitly with `bun .\src\cli.ts runtime-profile cpu` or the chip; keep all
+environments/assets for inspection.
 Mock tests do not certify real GPU compatibility, performance or audio quality.
 
 Doctor hashes local files and probes pinned imports/versions without loading model
@@ -434,7 +436,7 @@ An old `paused` entry in `config.json` is ignored and dropped on the next write.
 ## Sidebar block
 
 `open-vox install` adds a small **open-vox** block to the OpenCode sidebar with
-an instance-local service icon and four buttons across two rows:
+an instance-local service icon, a runtime chip and four buttons in one row:
 
 - **Service On/Off**: the title icon shows confirmed On (green), Off (red), or
   unconfirmed (neutral and not clickable). Off cancels this instance's work,
@@ -479,6 +481,18 @@ an instance-local service icon and four buttons across two rows:
   It starts at 1x per instance, survives Off/On and is never written to shared config.
   The label confirms stored preference, not audible application: missing host
   acknowledgment or SoundPlayer fallback can leave playback at its original rate.
+- **Runtime: CPU / GPU** (chip below the `LID: … · Kokoro: …` row): shows the
+  confirmed shared `runtimeProfile` (**CPU** = `cpu`, **GPU** = `cuda13`; **CPU/GPU**
+  while unconfirmed) and clicking it requests the other profile through the same
+  control channel as the other buttons. The plugin applies exactly the
+  `open-vox runtime-profile` gate: switching to CPU is always allowed; GPU requires
+  only a qualified Kokoro GPU environment (see
+  [Optional managed CUDA13 profile](#optional-managed-cuda13-profile-windows-cpython-313-amd64)).
+  When GPU is not available the chip is muted and a click sends nothing and shows a
+  warning toast with the reason (`Kokoro GPU not qualified (<code>): see open-vox doctor`).
+  An accepted change writes only `runtimeProfile` (like the CLI), is shared by every
+  OpenCode instance and the CLI, and applies from the next narration. The label
+  changes only after the plugin confirms the new value; it is available while paused or Off.
 
 Each server plugin instance retains at most one latest manual response and one last
 audio artifact, bound to its session and message. Switching sessions invalidates
