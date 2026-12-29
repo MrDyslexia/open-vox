@@ -277,6 +277,8 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         return 1;
       }
       if (result.removedLegacy) deps.out(LEGACY_REMOVED);
+      // The registration succeeded; an old file that could not be deleted is only a warning (exit 0).
+      for (const warning of result.warnings) deps.err(`Warning: ${warning}`);
       if (result.changed) {
         deps.out(`Registered ${result.entry} in ${result.configFile} "plugins" (server plugin and sidebar block).`);
         deps.out("OpenCode loads it from this checkout: keep it in place and its dependencies installed (bun install).");

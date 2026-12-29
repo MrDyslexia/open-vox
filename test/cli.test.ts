@@ -246,6 +246,36 @@ describe("install / uninstall", () => {
     expect(h.files.get(OC)).toBe("{ nope");
     expect(h.err.join("\n")).toMatch(/^Could not register the plugin: .*opencode\.json/);
   });
+  test("a legacy file that cannot be removed is reported as a warning after a successful registration", async () => {
+    const h = harness();
+    const legacy = "C:\\cfg\\plugins\\open-vox.js";
+    h.files.set(legacy, "old");
+    const remove = h.deps.installFs.remove;
+    h.deps.installFs.remove = (p) => { if (p === legacy) throw new Error("EPERM: operation not permitted"); remove(p); };
+    expect(await runCli(["install"], h.deps)).toBe(0);
+    expect(plugins(h)).toEqual(["C:\\repo"]);
+    expect(h.files.get(legacy)).toBe("old");
+    expect(h.err).toEqual([`Warning: could not remove old file ${legacy}: EPERM: operation not permitted; delete it manually`]);
+    expect(h.out).toEqual([
+      'Registered C:\\repo in C:\\cfg\\opencode.json "plugins" (server plugin and sidebar block).',
+      "OpenCode loads it from this checkout: keep it in place and its dependencies installed (bun install).",
+      "Restart OpenCode to load the changes.",
+    ]);
+  });
+  test("install does not duplicate a registration that lives in opencode.jsonc next to opencode.json", async () => {
+    const h = harness();
+    h.files.set(OC, "{}");
+    h.files.set("C:\\cfg\\opencode.jsonc", '{ "plugins": ["C:/repo"] }');
+    expect(await runCli(["install"], h.deps)).toBe(0);
+    expect(h.files.get(OC)).toBe("{}");
+    expect(h.out[0]).toBe("Already registered in C:\\cfg\\opencode.jsonc.");
+  });
+  test("uninstall after an install that created opencode.json leaves no empty plugins list", async () => {
+    const h = harness();
+    await runCli(["install"], h.deps);
+    expect(await runCli(["uninstall"], h.deps)).toBe(0);
+    expect(h.files.get(OC)).toBe("{\n}\n");
+  });
   test("uninstall removes only the entry and keeps other plugins", async () => {
     const h = harness();
     h.files.set(OC, JSON.stringify({ plugins: ["other"] }));

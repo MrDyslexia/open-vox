@@ -49,7 +49,7 @@ describe("install", () => {
     const fs = memoryFs();
     const result = install({ ...base, fs });
     expect(json(fs, OC)).toEqual({ plugins: [ROOT] });
-    expect(result).toEqual({ configFile: OC, entry: ROOT, changed: true, removedLegacy: false });
+    expect(result).toEqual({ configFile: OC, entry: ROOT, changed: true, removedLegacy: false, warnings: [] });
     expect([...fs.files.keys()]).toEqual([OC]);
   });
   test("adds exactly one entry and preserves every other key and plugin", () => {
@@ -109,6 +109,41 @@ describe("install", () => {
     const snapshot = new Map(fs.files);
     expect(() => install({ ...base, fs })).toThrow(/opencode\.json/);
     expect(fs.files).toEqual(snapshot);
+  });
+  test.each([
+    ["only opencode.jsonc", { [OC]: "{}", [OCC]: JSON.stringify({ plugins: [ROOT] }) }, OCC],
+    ["only opencode.json", { [OC]: JSON.stringify({ plugins: ["C:/repo/open-vox"] }), [OCC]: '{ "plugins": [] }' }, OC],
+  ])("with both config files, a registration in %s counts as installed and nothing is written", (_label, initial, where) => {
+    const fs = memoryFs(initial);
+    const snapshot = new Map(fs.files);
+    expect(install({ ...base, fs })).toEqual({ configFile: where, entry: ROOT, changed: false, removedLegacy: false, warnings: [] });
+    expect(fs.files).toEqual(snapshot);
+  });
+  test.each([
+    ["top-level list", "[]"],
+    ["empty file", ""],
+    ["byte order mark", '\uFEFF{ "plugins": [] }'],
+    ["plugins is a string", '{ "plugins": "x" }'],
+    ["null", "null"],
+  ])("install and uninstall leave a config they refuse (%s) byte-identical", (_label, raw) => {
+    const fs = memoryFs({ [OC]: raw });
+    expect(() => install({ ...base, fs })).toThrow(/opencode\.json/);
+    expect(fs.files.get(OC)).toBe(raw);
+    expect(uninstall({ ...base, fs }).warnings.join(" ")).toMatch(/opencode\.json/);
+    expect([...fs.files.entries()]).toEqual([[OC, raw]]);
+  });
+  test("a legacy file that cannot be removed is a warning: the registration is kept and the other files are cleaned", () => {
+    const fs = memoryFs({ [PLUGIN_JS]: "old", [OLD_TUI]: "old" });
+    const remove = fs.remove;
+    fs.remove = (path) => { if (path === PLUGIN_JS) throw new Error("EBUSY: resource busy or locked"); remove(path); };
+    const result = install({ ...base, fs });
+    expect(result).toEqual({
+      configFile: OC, entry: ROOT, changed: true, removedLegacy: true,
+      warnings: [`could not remove old file ${PLUGIN_JS}: EBUSY: resource busy or locked; delete it manually`],
+    });
+    expect(json(fs, OC)).toEqual({ plugins: [ROOT] });
+    expect(fs.files.get(PLUGIN_JS)).toBe("old");
+    expect(fs.files.has(OLD_TUI)).toBe(false);
   });
   test("honors the given config directory", () => {
     const fs = memoryFs();
@@ -179,7 +214,7 @@ describe("uninstall and inspect", () => {
       [OCC]: `{\n  // c\n  "plugins": ["other", ${JSON.stringify(ROOT)}],\n}\n`,
     });
     expect(uninstall({ ...base, fs }).removed).toEqual([OC, OCC]);
-    expect(json(fs, OC)).toEqual({ plugins: [] });
+    expect(fs.files.get(OC)).toBe("{}");
     expect(fs.files.get(OCC)).toContain("// c");
     expect(fs.files.get(OCC)).not.toContain(JSON.stringify(ROOT));
   });
@@ -189,6 +224,53 @@ describe("uninstall and inspect", () => {
     install({ ...base, fs });
     uninstall({ ...base, fs });
     expect(fs.files.get(OC)).toBe(raw);
+  });
+  test("uninstall drops a plugins key that install added, restoring the original bytes", () => {
+    const raw = '{\n  "model": "m"\n}\n';
+    const fs = memoryFs({ [OC]: raw });
+    install({ ...base, fs });
+    expect(json(fs, OC)).toEqual({ model: "m", plugins: [ROOT] });
+    uninstall({ ...base, fs });
+    expect(fs.files.get(OC)).toBe(raw);
+  });
+  test("uninstall after install created opencode.json leaves an empty object", () => {
+    const fs = memoryFs();
+    install({ ...base, fs });
+    uninstall({ ...base, fs });
+    expect(fs.files.get(OC)).toBe("{\n}\n");
+  });
+  test("uninstall keeps a plugins list that still has entries, and an empty list it did not change", () => {
+    const kept = memoryFs({ [OC]: '{\n  "plugins": [\n    "other",\n    "C:/repo/open-vox"\n  ],\n  "model": "m"\n}\n' });
+    uninstall({ ...base, fs: kept });
+    expect(kept.files.get(OC)).toBe('{\n  "plugins": [\n    "other"\n  ],\n  "model": "m"\n}\n');
+    const empty = '{\n  "plugins": [\n  ]\n}\n';
+    const untouched = memoryFs({ [OC]: empty });
+    expect(uninstall({ ...base, fs: untouched }).removed).toEqual([]);
+    expect(untouched.files.get(OC)).toBe(empty);
+  });
+  test("uninstall drops an emptied plugins key between other keys of a jsonc file, keeping comments", () => {
+    const raw = `{\n  // c\n  "model": "m",\n  "plugins": [\n    ${JSON.stringify(ROOT)},\n  ],\n  "theme": "t",\n}\n`;
+    const fs = memoryFs({ [OCC]: raw });
+    uninstall({ ...base, fs });
+    expect(fs.files.get(OCC)).toBe('{\n  // c\n  "model": "m",\n  "theme": "t",\n}\n');
+  });
+  test.each([
+    ["existing list", '{\r\n  // c\r\n  "plugins": [\r\n    "other",\r\n  ],\r\n}\r\n'],
+    ["no plugins key", '{\r\n  "model": "m"\r\n}\r\n'],
+  ])("CRLF configs (%s) keep CRLF on install and round-trip byte-identically", (_label, raw) => {
+    const fs = memoryFs({ [OC]: raw });
+    install({ ...base, fs });
+    const installed = fs.files.get(OC)!;
+    expect(installed).toContain(JSON.stringify(ROOT));
+    expect(installed.replace(/\r\n/g, "")).not.toContain("\n");
+    uninstall({ ...base, fs });
+    expect(fs.files.get(OC)).toBe(raw);
+  });
+  test("sibling paths (-fork, subdirectories) survive uninstall", () => {
+    const siblings = ["C:\\repo\\open-vox-fork", "C:\\repo\\open-vox\\sub", "C:/repo/open-vox/sub", "file:///C:/repo/open-vox-fork"];
+    const fs = memoryFs({ [OC]: JSON.stringify({ plugins: [ROOT, ...siblings] }) });
+    uninstall({ ...base, fs });
+    expect(json(fs, OC)).toEqual({ plugins: siblings });
   });
   test("uninstalling when nothing is installed changes nothing", () => {
     const fs = memoryFs({ [OC]: '{ "plugins": ["other"] }' });

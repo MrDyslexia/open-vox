@@ -16,7 +16,8 @@ export type InstallOptions = {
   /** Absolute path of this repository checkout: the `plugins` entry OpenCode loads. */
   repoRoot: string;
 };
-export type InstallResult = { configFile: string; entry: string; changed: boolean; removedLegacy: boolean };
+/** `warnings` name legacy artifacts that could not be removed; the registration itself succeeded. */
+export type InstallResult = { configFile: string; entry: string; changed: boolean; removedLegacy: boolean; warnings: string[] };
 export type UninstallResult = { removed: string[]; removedLegacy: boolean; warnings: string[] };
 export type InstallState = { registered: boolean; configFile?: string; legacy: boolean };
 
@@ -127,17 +128,32 @@ function removeItem(raw: string, items: Node[], index: number): string {
   return splice(raw, item.offset, end + (comma ? comma[0].length : 0));
 }
 
-/** Removes every `key` entry matching one of `targets`; returns the input unchanged when none match. Throws on unparsable input. */
-function removeEntries(raw: string, file: string, key: string, targets: string[]): string {
+/**
+ * Removes every `key` entry matching one of `targets`; returns the input unchanged when none match. Throws on unparsable input.
+ * With `dropEmptyKey`, a `key` list emptied by this removal is deleted together with its property (one that was already
+ * empty, or still has entries, stays).
+ */
+function removeEntries(raw: string, file: string, key: string, targets: string[], dropEmptyKey = false): string {
   let next = raw;
   for (;;) {
-    const items = parseConfig(next, file, key).list?.children ?? [];
+    const parsed = parseConfig(next, file, key);
+    const items = parsed.list?.children ?? [];
     let index = items.length - 1;
     while (index >= 0 && !matches(nodeValue(items[index]!), targets)) index--;
-    if (index < 0) return next;
-    next = removeItem(next, items, index);
+    if (index >= 0) { next = removeItem(next, items, index); continue; }
+    if (!dropEmptyKey || next === raw || !parsed.list || items.length > 0) return next;
+    const properties = parsed.root.children ?? [];
+    return removeItem(next, properties, properties.findIndex((property) => property.children?.[1] === parsed.list));
   }
 }
+
+const registeredIn = (raw: string, file: string, repoRoot: string): boolean => {
+  try {
+    return (parseConfig(raw, file, "plugins").list?.children ?? []).some((item) => matches(nodeValue(item), [repoRoot]));
+  } catch {
+    return false;
+  }
+};
 
 /** The OpenCode config file to register in: opencode.json, or an existing opencode.jsonc when there is no opencode.json. */
 function configFileFor(fs: InstallFs, configDir: string): string {
@@ -145,29 +161,56 @@ function configFileFor(fs: InstallFs, configDir: string): string {
   return !fs.exists(p.opencodeJson) && fs.exists(p.opencodeJsonc) ? p.opencodeJsonc : p.opencodeJson;
 }
 
-/** Removes files and cli.json/tui.json entries left by earlier installs. Unparsable JSON files are left untouched. */
-function removeLegacy(fs: InstallFs, configDir: string): boolean {
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Removes files and cli.json/tui.json entries left by earlier installs. Unparsable JSON files are left untouched; a failed removal or write becomes a warning. */
+function removeLegacy(fs: InstallFs, configDir: string): { removed: boolean; warnings: string[] } {
   const p = paths(configDir);
   let removed = false;
+  const warnings: string[] = [];
   for (const path of p.legacyFiles) {
-    if (fs.exists(path)) { fs.remove(path); removed = true; }
+    if (!fs.exists(path)) continue;
+    try {
+      fs.remove(path);
+      removed = true;
+    } catch (error) {
+      warnings.push(`could not remove old file ${path}: ${message(error)}; delete it manually`);
+    }
   }
   for (const [path, key] of [[p.cliJson, "plugins"], [p.tuiJson, "plugin"]] as const) {
     const raw = fs.read(path);
     if (raw === undefined) continue;
+    let next: string;
     try {
-      const next = removeEntries(raw, win32.basename(path), key, p.legacyEntries);
-      if (next !== raw) { fs.write(path, next); removed = true; }
+      next = removeEntries(raw, win32.basename(path), key, p.legacyEntries);
     } catch {
-      // A file we cannot parse is left untouched.
+      continue; // A file we cannot parse is left untouched.
+    }
+    if (next === raw) continue;
+    try {
+      fs.write(path, next);
+      removed = true;
+    } catch (error) {
+      warnings.push(`could not remove old open-vox entries from ${path}: ${message(error)}; remove them manually`);
     }
   }
-  return removed;
+  return { removed, warnings };
 }
 
-/** Registers the checkout in opencode.json `plugins` (idempotent) and removes earlier install artifacts. Throws, changing nothing, when the config cannot be edited safely. */
+/**
+ * Registers the checkout in opencode.json `plugins` (idempotent: a registration already in opencode.json or opencode.jsonc
+ * counts) and removes earlier install artifacts. Throws, changing nothing, when the config cannot be edited safely.
+ */
 export function install(options: InstallOptions): InstallResult {
   const { fs, configDir, repoRoot } = options;
+  const p = paths(configDir);
+  for (const existing of [p.opencodeJson, p.opencodeJsonc]) {
+    const raw = fs.read(existing);
+    if (raw !== undefined && registeredIn(raw, existing, repoRoot)) {
+      const legacy = removeLegacy(fs, configDir);
+      return { configFile: existing, entry: repoRoot, changed: false, removedLegacy: legacy.removed, warnings: legacy.warnings };
+    }
+  }
   const configFile = configFileFor(fs, configDir);
   const file = win32.basename(configFile);
   const raw = fs.read(configFile);
@@ -181,12 +224,11 @@ export function install(options: InstallOptions): InstallResult {
     } catch (error) {
       throw new Error(`${error instanceof Error ? error.message : String(error)}; add "${repoRoot}" to its "plugins" list manually`);
     }
-    const registered = (parsed.list?.children ?? []).some((item) => matches(nodeValue(item), [repoRoot]));
-    next = registered ? raw : appendEntry(raw, parsed, "plugins", repoRoot);
+    next = appendEntry(raw, parsed, "plugins", repoRoot);
   }
-  const changed = next !== raw;
-  if (changed) fs.write(configFile, next);
-  return { configFile, entry: repoRoot, changed, removedLegacy: removeLegacy(fs, configDir) };
+  fs.write(configFile, next);
+  const legacy = removeLegacy(fs, configDir);
+  return { configFile, entry: repoRoot, changed: true, removedLegacy: legacy.removed, warnings: legacy.warnings };
 }
 
 /** Removes the checkout from opencode.json/opencode.jsonc `plugins` and earlier install artifacts; other entries stay. */
@@ -198,13 +240,15 @@ export function uninstall(options: InstallOptions): UninstallResult {
     const raw = fs.read(configFile);
     if (raw === undefined) continue;
     try {
-      const next = removeEntries(raw, win32.basename(configFile), "plugins", [repoRoot]);
+      const next = removeEntries(raw, win32.basename(configFile), "plugins", [repoRoot], true);
       if (next !== raw) { fs.write(configFile, next); result.removed.push(configFile); }
     } catch (error) {
       result.warnings.push(`${error instanceof Error ? error.message : String(error)}; remove "${repoRoot}" from its "plugins" list manually`);
     }
   }
-  result.removedLegacy = removeLegacy(fs, configDir);
+  const legacy = removeLegacy(fs, configDir);
+  result.removedLegacy = legacy.removed;
+  result.warnings.push(...legacy.warnings);
   return result;
 }
 
