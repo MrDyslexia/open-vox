@@ -17,7 +17,7 @@ Bring the features added on the OpenCode V2 line (`feat/opencode-v2`, tip `0a8a5
 ## Tasks
 
 - [x] T0 — Baseline: V1 `bun test` + `bun run typecheck` on `main`; run the `0a8a5ef` test suite in a temp worktree to learn the WIP state of F1–F5 — inline — commit: n/a (evidence L4)
-- [ ] T1 — S1 — worker — commit:
+- [x] T1 — S1 — worker — commit: 39585d9
 - [ ] T2 — S2, S3 — worker — commit:
 - [ ] T3 — S4 — worker — commit:
 - [ ] T4 — S5 — worker — commit:
@@ -33,3 +33,4 @@ Verification per task: `bun test`, `bun run typecheck`; Python tests with the Ko
 - L2 Decision: two long-lived branches (not dual adapters / monorepo). `origin/opencode-v2` = `c8a0bd0`; `origin/main` force-pushed to V1 `1c08cbf` by the user. Uncommitted V2 work preserved as local WIP commit `0a8a5ef` on `feat/opencode-v2` (not pushed).
 - L3 Explorer map (task my90g4aq-1-dag9): order F1 → F2+F3 → F4 → F5 → F6 → F7. Tests: F1 `test/gpu-runtime.test.ts`, `test/config.test.ts`; F2 `test/gpu-runtime.test.ts` (cuda13+torch, direct Kokoro), `test/kokoro-engine.test.ts`; F3 `test/python/test_narration_worker.py`; F4 `test/setup-gpu.test.ts`; F5 `test/cli.test.ts` (kokoro-only, refuses-cuda13, torch, doctor cases only); F6 `test/repeat-control.test.ts`, `test/wiring.test.ts` profile tests (need V1 adaptation); F7 `test/repeat-ui.test.ts`. V1 wiring points: `open-vox-v1` `src/plugin.ts:318-329` (`createOpenVox` controlOptions), `:523` `OpenVoxPlugin`, `:577` `client.tui.publish`; `tui/open-vox.tsx:10,32` (`publishAttached`), `:63` (`api.ui.toast`). Open: `0a8a5ef` is WIP — F2/F3 may be incomplete; Python test command unverified.
 - L4 T0 baseline: V1 `1c08cbf`: `bun test` 793 pass / 5 skip / 0 fail, typecheck OK. WIP `0a8a5ef`: `bun test` 934 pass / 0 fail, typecheck OK (WIP is green). Python on V1 with kokoro-venv: 1 pre-existing failure `test_mock_qualification_publishes_only_after_all_evidence_and_preserves_failures`, 5 skipped; not caused by the port — must not get worse.
+- L5 T1 done (39585d9): `src/gpu-runtime.ts` and `src/config.ts` taken whole from `0a8a5ef` (diff was F1-only); tests `test/config.test.ts`, F1 parts of `test/gpu-runtime.test.ts` (F2 cases held back for T2). RED: missing exports `runtimeProfileRefusal`/`inspectGpuRole`; GREEN: `bun test` 797 pass / 5 skip / 0 fail, typecheck OK (parent-verified). Side effect intended by S1: `src/kokoro-engine.ts:269` `selectGpuPython(root, "kokoro", …)` now uses GPU when only Kokoro is qualified. Env note: kokoro-engine/acceptance tests need `tmpdir()/opencode` to exist (pre-existing test fragility; 16 ENOENT in sandbox temps).
