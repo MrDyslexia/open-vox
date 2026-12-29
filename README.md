@@ -6,16 +6,68 @@ built-in Windows voices as a fallback. No cloud service and no sherpa-onnx.
 
 ## Quick start
 
+Requirements: Windows, **OpenCode 2.6.7**, [Bun](https://bun.sh), and Python 3
+(only for `setup kokoro`).
+
 ```powershell
-bun install --ignore-scripts
+bun install --ignore-scripts  # in this checkout; OpenCode loads the plugin from here
 bun link                      # makes the `open-vox` command available globally
 open-vox setup kokoro         # venv + model download (about 340 MB)
-open-vox install              # registers the plugin and the sidebar block
+open-vox install              # adds this checkout to opencode.json "plugins"
 open-vox doctor               # checks everything
 ```
 
-Then restart OpenCode. Requirements: Windows, [Bun](https://bun.sh), and Python 3
-(only for `setup kokoro`).
+Then restart OpenCode. The checkout is the installed plugin: keep it in place and
+keep its `node_modules` (run `bun install` again after pulling). Moving or deleting
+it breaks the plugin until you run `open-vox install` from the new location.
+
+This `main` branch supports only OpenCode 2.x (2.6.7). The OpenCode 1.x version is
+frozen on the `open-vox-v1` branch (local at the time of writing).
+
+## Install and uninstall
+
+`open-vox install` adds the absolute path of this checkout to the `"plugins"` list
+of `<config>/opencode.json`. One entry loads both the server plugin and the sidebar
+block: OpenCode reads `package.json` `exports` (`./server` → `src/opencode-v2.ts`,
+`./tui` → `tui/open-vox.tsx`). Nothing is copied or rewritten.
+
+- `<config>` is `OPENCODE_CONFIG_DIR` when set, otherwise `~/.config/opencode`;
+  `--config-dir <dir>` overrides both.
+- If `opencode.jsonc` is the only config file, it is used instead. Comments, layout
+  and your other entries are preserved; a file that cannot be parsed is refused
+  and left unchanged.
+- It is idempotent: running it again (or with another spelling of the same path)
+  changes nothing and prints `Already registered in <file>.`
+- Restart OpenCode after installing or uninstalling.
+
+`open-vox uninstall` removes only that entry (and the `"plugins"` key if it becomes
+empty). Settings and downloaded voices in `%LOCALAPPDATA%\open-vox` are kept.
+
+**Older installs.** Both commands also remove files left by earlier versions under
+`<config>`: `plugins/open-vox.js`, `tui-plugins/open-vox.tsx`, `tui-plugins/open-vox/`,
+the agentVoz equivalents, and their entries in `cli.json`/`tui.json`. If an old file
+cannot be deleted, `install` still registers the plugin, prints a warning naming
+the file (delete it manually) and exits 0; `uninstall` exits 1.
+
+`--no-tui` is no longer accepted (exit code 2): a single entry loads the server
+plugin and the sidebar together.
+
+`open-vox doctor` reports one **OpenCode plugin** line (`registered in <file>
+(server and sidebar)`, or FAIL with `run: open-vox install`) and an **Old install
+files** WARN while leftovers exist. `open-vox status` shows `plugin: installed
+(<file>)` or `not installed`.
+
+### Testing in an isolated OpenCode config
+
+To try the plugin without touching your real OpenCode setup, point both the
+installer and OpenCode at an empty directory:
+
+```powershell
+$env:OPENCODE_CONFIG_DIR = Join-Path $env:TEMP "open-vox-oc-test"
+New-Item -ItemType Directory -Force $env:OPENCODE_CONFIG_DIR | Out-Null
+open-vox install
+opencode --standalone --print-logs
+```
 
 ## Terminal commands
 
@@ -24,8 +76,8 @@ no restart, even while OpenCode is running.
 
 | Command | What it does |
 | --- | --- |
-| `open-vox install [--no-tui]` | Register the plugin and the sidebar block in OpenCode |
-| `open-vox uninstall` | Remove both (settings and downloaded voices are kept) |
+| `open-vox install [--config-dir <dir>]` | Add this checkout to OpenCode's `opencode.json` `"plugins"` (server + sidebar) |
+| `open-vox uninstall [--config-dir <dir>]` | Remove that entry and files left by older installs (settings and voices are kept) |
 | `open-vox setup kokoro\|piper` | Download a local neural voice engine |
 | `open-vox setup narration` | Explicitly prepare pinned contextual ES/EN detection in a separate CPU environment |
 | `open-vox setup narration-onnx --lid-source <dir>` | Explicitly provision the inactive standalone ONNX FP32 detector from a local model directory (does not activate it) |
@@ -455,8 +507,9 @@ restart. Deleting the owner session or disposing the plugin removes owned audio
 after player handles close. Repeat requests received while paused remain rejected;
 they are not retained completed responses.
 
-Speak, Repeat and Pause use correlated, metadata-only `tui.command.execute` events sent
-through the attached SDK client's `tui.publish`. Instance nonce, session, request
+Speak, Repeat and Pause travel as correlated, metadata-only commands over the
+`open-vox` plugin RPC (`src/rpc.ts`): the sidebar calls its `command` method and the
+server answers with `command` events. Instance nonce, session, request
 identity and expiry guard replay on the server. Speak/Repeat also validate the
 latest message identity; Repeat checks the audio revision. Pause sends an explicit
 `pause` or `resume` action, never a toggle; the
@@ -469,47 +522,53 @@ format and skips live/reused PIDs, unknown access state and symlinks/junctions.
 Cached audio is local sensitive content, not an encrypted archive or history.
 
 For the voice, the block and the CLI share the same settings file, so a change in
-one shows up in the other within a second. The block is a separate TUI plugin
-(`tui/open-vox.tsx`). OpenCode 2.x loads TUI plugins only as directories, so `install`
-copies it to `~/.config/opencode/tui-plugins/open-vox/tui.tsx` and registers that
-directory in `cli.json` `plugins`; existing entries are preserved. It also removes a
-previous single-file install (`tui-plugins/open-vox.tsx` and its `tui.json` entry).
+one shows up in the other within a second. The block is the TUI half of the same
+plugin (`tui/open-vox.tsx`), loaded from this checkout by the single `"plugins"`
+entry; the server half is `src/opencode-v2.ts`.
 
-On OpenCode 2.x the server loader in `plugins/open-vox.js` re-exports the V2 entrypoint
-`src/opencode-v2.ts`. The sidebar and the server plugin talk through the `open-vox` plugin
-RPC (`src/rpc.ts`), which replaces the V1 `tui.command.execute` channel; the encoded
-commands are unchanged.
+The sidebar only acts on its own project: it sends every call with the current
+location (falling back to OpenCode's default location) and ignores `command`
+events from another directory, or from another workspace when the event names one.
+Colors come from the active OpenCode 2.x theme.
 
 ## How it works
 
-1. `src/plugin.ts` admits automatic narration only after a fresh user turn is
+1. `src/opencode-v2.ts` subscribes only to the session events it handles and
+   ignores events from another directory or workspace (or without a location).
+   A response is considered final only on `session.execution.succeeded`, and only
+   the assistant message of that execution's latest step is a candidate; failed or
+   interrupted executions narrate nothing. If the turn contains injected or unknown
+   message kinds (system, synthetic, shell, compaction, location switches and
+   similar), it fails closed and narrates nothing. Repeated or replayed events and
+   reconnects never narrate the same message twice.
+2. `src/plugin.ts` admits automatic narration only after a fresh user turn is
    observed. Separately, sidebar discovery may read bounded persisted history for
    explicit Speak/Repeat eligibility. Historical responses never autoplay, including
    after service re-enabling or Pause/Resume.
-2. `src/final-response.ts` accepts a message only when it is a root-session
+3. `src/final-response.ts` accepts a message only when it is a root-session
    assistant reply with `finish: "stop"`, a completion time, no error, no
    summary flag, and permitted text. Tool turns, errors, aborts, compaction,
    child sessions and malformed data are rejected.
-3. `src/markdown-narration.ts` builds a bounded derived structural plan from
+4. `src/markdown-narration.ts` builds a bounded derived structural plan from
    Markdown; deterministic policies and optional pinned local token classification
    resolve pronunciation. Piper/SAPI use a reduced flattened text representation.
-4. Engines, re-chosen on every utterance (`auto` order below):
+5. Engines, re-chosen on every utterance (`auto` order below):
    - `src/kokoro-engine.ts` + `src/narration-worker.ts` + `scripts/narration_worker.py`: [Kokoro](https://github.com/thewh1teagle/kokoro-onnx)
       (82M ONNX model, CUDA when usable or CPU).
    - `src/piper-engine.ts`: [Piper](https://github.com/rhasspy/piper) voices
      (`es_MX-claude-high`, `en_US-lessac-high`).
    - Windows SAPI voices as the last resort.
-5. `src/speech-sink.ts` queues messages serially. A new user turn, a session
+6. `src/speech-sink.ts` queues messages serially. A new user turn, a session
    error stops the current speech; pausing freezes the playing audio and
    cancels queued and in-flight synthesis (see Pause above). The pause flag is
    held in memory by each plugin instance and changes only through the control
    channel.
-6. `src/player.ts` + `scripts/player.ps1` play the cached audio through one
+7. `src/player.ts` + `scripts/player.ps1` play the cached audio through one
    persistent `powershell.exe -STA` host (WPF `MediaPlayer`) per plugin
    instance, started on the first narration and stopped when idle. If the host
    cannot start or fails, that playback falls back to the one-shot
    `SoundPlayer` path.
-7. `src/config.ts` is the shared settings file used by the plugin, the CLI and
+8. `src/config.ts` is the shared settings file used by the plugin, the CLI and
    the sidebar block.
 
 ### Persistent narration model ownership
@@ -575,7 +634,8 @@ These override the settings file when set:
 - `OPEN_VOX_ENGINE`, `OPEN_VOX_SPEED`, `OPEN_VOX_KOKORO_VOICE_ES`, `OPEN_VOX_KOKORO_VOICE_EN`.
 - `OPEN_VOX_VOICE_ES` / `OPEN_VOX_VOICE_EN`: Piper model names.
 - `OPEN_VOX_HOME`: where models and settings live (default `%LOCALAPPDATA%\open-vox`).
-- `OPENCODE_CONFIG_DIR`: OpenCode config directory (default `~/.config/opencode`).
+- `OPENCODE_CONFIG_DIR`: OpenCode config directory used by `install`, `uninstall`,
+  `doctor` and `status` (default `~/.config/opencode`; `--config-dir` overrides it).
 - `OPEN_VOX_LOG=<file>`: write a small diagnostic log.
 
 ## Verify locally
@@ -617,6 +677,9 @@ and `unattributed` residuals reconcile cold exclusive timings with parent wall; 
 
 ## Known limits
 
+- The OpenCode 2.6.7 port is covered by automated tests; live validation in
+  OpenCode 2.6.7 (spoken narration and the sidebar) is still pending. Earlier live
+  evidence below was gathered on older OpenCode versions.
 - `opencode run` exits right after the session goes idle, which can cut speech
   short. Use the TUI or a server session.
 - Contextual ES/EN pronunciation requires explicit `setup narration`. Missing or
@@ -626,7 +689,7 @@ and `unattributed` residuals reconcile cold exclusive timings with parent wall; 
   `OPEN_VOX_VOICE_*` or the Windows settings instead.
 - Automated sidebar checks use opentui's test renderer; live evidence is limited
   to the user-confirmed Repeat scenario below, not full sidebar qualification.
-- Repeat has deterministic fake-process, isolated-filesystem, attached SDK
+- Repeat has deterministic fake-process, isolated-filesystem, plugin RPC
   transport, handshake and UI-guard tests plus a TSX transpile check. After the
   sidebar session-binding fix and a user-controlled restart, the user confirmed
   Repeat enabled and replayed a newly narrated answer in the live session.

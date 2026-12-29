@@ -1,5 +1,7 @@
 # OpenCode V2 port
 
+> **Superseded** by [`opencode-v2-migration.md`](opencode-v2-migration.md): target OpenCode 2.6.7, V2-only `main` (V1 frozen on `open-vox-v1`). The history below is kept unchanged.
+
 Objective: load and run Open-Vox on OpenCode 2.x (V2 plugin loader) without rewriting the tested coordinator. Branch: `main` (user-directed). Delivery: work-unit commits on main. Runner: `bun test`, `bun run typecheck`.
 
 ## Specs
