@@ -4,6 +4,19 @@ An OpenCode plugin that reads the agent's final answer aloud. Windows-first and
 local-only: neural voices run on your machine (Kokoro, then Piper), with the
 built-in Windows voices as a fallback. No cloud service and no sherpa-onnx.
 
+## OpenCode versions and branches
+
+| Branch | OpenCode | Plugin API |
+| --- | --- | --- |
+| `main` | V1 (`opencode-ai` 1.x) | `@opencode-ai/plugin` |
+| `opencode-v2` | V2 (`@opencode/cli` 2.x) | `@opencode/plugin` |
+
+The two lines never merge into each other. Cut work branches from the line you
+target (`feat/v1-*` from `main`, `feat/v2-*` from `opencode-v2`) and open the
+pull request against that same line. Fixes to the shared core (Kokoro, narration,
+GPU runtime) move between lines with `git cherry-pick`. The `line-guard` check
+fails any pull request that crosses the lines.
+
 ## Quick start
 
 ```powershell
