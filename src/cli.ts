@@ -34,7 +34,7 @@ export type CliDeps = {
   say: (text: string) => Promise<void>;
   /** Moves the pre-rename data folder to its new location, when applicable. Throws on failure. */
   migrateHome: () => { from: string; to: string } | undefined;
-  setup: (what: "kokoro" | "piper" | "narration" | "narration-onnx" | "gpu", options?: { lidSource: string }) => Promise<void>;
+  setup: (what: "kokoro" | "piper" | "narration" | "narration-onnx" | "gpu", options?: { lidSource?: string; kokoroOnly?: boolean }) => Promise<void>;
   gpuStatus?: (home: string) => { ready: boolean; qualified: boolean; code: string };
   narrationStatus?: (home: string) => Promise<NarrationReadiness>;
   /** Optional ONNX readiness; when absent the doctor prints no ONNX line at all. */
@@ -51,7 +51,7 @@ Setup
   setup kokoro|piper                        Download a local neural voice engine
   setup narration                           Explicit pinned local LID + isolated CPU environment (~2 GB estimate)
   setup narration-onnx --lid-source <dir>   Explicit ONNX FP32 LID (~709 MB, local source, no torch); does not activate it
-  setup gpu                                Create NEW hash-locked CUDA13 envs (12 GiB free required); no activation
+  setup gpu [--kokoro-only]                 Create NEW hash-locked CUDA13 envs (12 GiB free required); --kokoro-only skips the LID env; no activation
   doctor                                    Check the installation
   status                                    Show current settings
 
@@ -295,7 +295,12 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         await deps.setup(what, { lidSource: source });
         return 0;
       }
-      if (args.length !== 1 || (what !== "kokoro" && what !== "piper" && what !== "narration" && what !== "gpu")) return usage(deps, "Usage: open-vox setup kokoro|piper|narration|gpu");
+      const SETUP_USAGE = "Usage: open-vox setup kokoro|piper|narration|gpu [--kokoro-only]";
+      if (what === "gpu" && args.length === 2 && args[1] === "--kokoro-only") {
+        await deps.setup(what, { kokoroOnly: true });
+        return 0;
+      }
+      if (args.length !== 1 || (what !== "kokoro" && what !== "piper" && what !== "narration" && what !== "gpu")) return usage(deps, SETUP_USAGE);
       await deps.setup(what);
       return 0;
     }
@@ -373,7 +378,7 @@ export async function main(argv: string[]): Promise<number> {
         log: (line: string) => console.log(line),
       };
       if (what === "gpu") {
-        await nodeSetupGpu(setupDeps.home, setupDeps.systemPython, setupDeps.log);
+        await nodeSetupGpu(setupDeps.home, setupDeps.systemPython, setupDeps.log, { kokoroOnly: options?.kokoroOnly === true });
       } else if (what === "narration-onnx") {
         await setupNarrationOnnx({ ...setupDeps, ...nodeNarrationOnnxFs, run: nodeNarrationRun, lidSource: options?.lidSource });
       } else if (what === "narration") await setupNarration({ ...setupDeps, ...nodeNarrationFs, run: nodeNarrationRun, download: nodeNarrationDownload });

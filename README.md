@@ -207,8 +207,9 @@ GPU latency, numerical parity and listening quality are not promised by setup.
 Use this only after reviewing the source and approving package downloads and
 offline inference. **Setup, qualification and activation are separate steps.**
 No command below plays audio, reinstalls the plugin, migrates app data, downloads
-models or rewrites the voice pack. Existing local ONNX LID/Kokoro assets and a
-working NVIDIA CUDA13-compatible driver are prerequisites.
+models or rewrites the voice pack. Existing local Kokoro assets and a working
+NVIDIA CUDA13-compatible driver are prerequisites; the full setup also needs the
+local ONNX LID assets (`setup gpu --kokoro-only` does not).
 
 The sealed [wheel lock](resources/runtime-cuda13-windows.json) selects 38 wheels
 for planned narration and 23 for direct Kokoro. Public PyPI metadata totals
@@ -249,6 +250,13 @@ if ($settings.narrationBackend -ne "onnx") { throw "ONNX backend must be selecte
 bun .\src\cli.ts runtime-profile cuda13
 if ($LASTEXITCODE -ne 0) { throw "Activation rejected; settings preserved" }
 ```
+
+`bun .\src\cli.ts setup gpu --kokoro-only` creates only `kokoro-gpu-venv`: it skips
+`pn-onnx-gpu-venv` and the ONNX LID asset check, installs only the 23 common wheels
+(~1.31 GB) with the same hashes and isolation, and keeps the same 12 GiB free-space
+floor and existing-destination refusal (an existing `pn-onnx-gpu-venv` is left
+untouched). Qualify it with the `kokoro-gpu-venv` command above. A later full
+`setup gpu` refuses because `kokoro-gpu-venv` already exists.
 
 `setup gpu` creates only `pn-onnx-gpu-venv` and `kokoro-gpu-venv` under app home.
 Downloads use anonymous HTTPS PyPI/file hosts, isolated pip, explicit hash-checked

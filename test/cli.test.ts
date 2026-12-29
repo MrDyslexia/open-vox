@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { runCli, type CliDeps } from "../src/cli";
+import { HELP, runCli, type CliDeps } from "../src/cli";
 import { DEFAULT_CONFIG, parseConfig, type Config } from "../src/config";
 import type { InstallFs } from "../src/installer";
 import { setupKokoro, KOKORO_FILES } from "../src/setup";
@@ -40,6 +40,20 @@ describe("explicit GPU setup and activation", () => {
     const h = harness({ migrateHome: () => { throw Error("no migration"); }, writeConfig: () => { throw Error("no activation"); } });
     expect(await runCli(["setup", "gpu"], h.deps)).toBe(0);
     expect(h.out).toEqual(["setup gpu"]); expect(h.spoken).toEqual([]); expect(h.files.size).toBe(0);
+  });
+  test("setup gpu --kokoro-only passes the Kokoro-only plan; any other flag is a usage error", async () => {
+    const calls: unknown[] = [];
+    const h = harness({ setup: async (what, options) => { calls.push([what, options]); } });
+    expect(await runCli(["setup", "gpu", "--kokoro-only"], h.deps)).toBe(0);
+    expect(calls).toEqual([["gpu", { kokoroOnly: true }]]);
+    expect(await runCli(["setup", "gpu"], h.deps)).toBe(0);
+    expect(calls).toEqual([["gpu", { kokoroOnly: true }], ["gpu", undefined]]);
+    for (const argv of [["setup", "gpu", "--lid-only"], ["setup", "gpu", "--kokoro-only", "x"], ["setup", "kokoro", "--kokoro-only"]]) {
+      expect(await runCli(argv, h.deps)).toBe(2);
+    }
+    expect(calls).toHaveLength(2);
+    expect(h.err.at(-1)).toBe("Usage: open-vox setup kokoro|piper|narration|gpu [--kokoro-only]");
+    expect(HELP).toContain("setup gpu [--kokoro-only]");
   });
   test("unqualified, partially ready, unsupported and Torch-profile activation preserve config", async () => {
     for (const gpu of [{ ready: false, qualified: false }, { ready: true, qualified: false }, { ready: true, qualified: true }]) {
