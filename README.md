@@ -6,6 +6,10 @@ built-in Windows voices as a fallback. No cloud service and no sherpa-onnx.
 
 ## OpenCode versions and branches
 
+**This branch (`opencode-v2`) is for OpenCode V2** (`@opencode/cli` 2.x, plugin API
+`@opencode/plugin`). For OpenCode V1, use the
+[`main` line](https://github.com/MrDyslexia/open-vox/tree/main#readme).
+
 | Branch | OpenCode | Plugin API |
 | --- | --- | --- |
 | `main` | V1 (`opencode-ai` 1.x) | `@opencode-ai/plugin` |
@@ -33,9 +37,6 @@ open-vox doctor               # checks everything
 Then restart OpenCode. The checkout is the installed plugin: keep it in place and
 keep its `node_modules` (run `bun install` again after pulling). Moving or deleting
 it breaks the plugin until you run `open-vox install` from the new location.
-
-This `main` branch supports only OpenCode 2.x (2.6.7). The OpenCode 1.x version is
-frozen on the `open-vox-v1` branch (local at the time of writing).
 
 ## Install and uninstall
 
@@ -70,31 +71,8 @@ plugin and the sidebar together.
 files** WARN while leftovers exist. `open-vox status` shows `plugin: installed
 (<file>)` or `not installed`.
 
-### Testing in an isolated OpenCode config
-
-To try the plugin without touching your real OpenCode setup, point both the
-installer and OpenCode at an empty directory:
-
-```powershell
-$env:OPENCODE_CONFIG_DIR = Join-Path $env:TEMP "open-vox-oc-test"
-New-Item -ItemType Directory -Force $env:OPENCODE_CONFIG_DIR | Out-Null
-open-vox install
-opencode --standalone --print-logs
-```
-
-Cautions:
-
-- `OPENCODE_CONFIG_DIR` set in a shell is inherited by every OpenCode process
-  started from it, including `opencode service restart` / service start. Never
-  restart or start the background service from that shell: the service would
-  then run with the isolated config and your normal OpenCode sessions would use
-  it too. Use a fresh shell without the variable for service commands.
-- Observed on OpenCode 2.6.7: with an isolated `OPENCODE_CONFIG_DIR`, model
-  calls failed with `AI.Error` even with open-vox not installed (empty, copied
-  and fully cloned config directories all failed). If prompts fail there, check
-  the same setup without open-vox before suspecting the plugin.
-- Set `OPEN_VOX_LOG=<file>` before starting OpenCode to log how the plugin
-  handles each session event (see Environment variables).
+To try the plugin without touching your real OpenCode setup, see
+[Testing in an isolated OpenCode config](docs/development.md#testing-in-an-isolated-opencode-config).
 
 ## Terminal commands
 
@@ -120,6 +98,12 @@ no restart, even while OpenCode is running.
 | `open-vox say <text>` | Speak a test sentence with the current settings |
 | `open-vox config path\|show\|reset` | Inspect or reset the settings file |
 
+Pause is no longer a terminal command. `open-vox pause`, `resume` and `toggle` were
+removed and now fail as unknown commands; use the **Pause** button in the sidebar.
+An old `paused` entry in `config.json` is ignored and dropped on the next write.
+
+## Voices and tone
+
 Defaults: Spanish `em_alex`, English `af_heart`. Voices whose id starts with `b`
 (for example `bm_george`) are British and use British phonemes automatically.
 
@@ -127,31 +111,6 @@ Defaults: Spanish `em_alex`, English `af_heart`. Voices whose id starts with `b`
 [`resources/voices`](resources/voices/README.md)). `open-vox setup kokoro` adds it to your
 voices pack, including on an existing install: re-run the command to receive it, then
 `open-vox voice em_blocktype`.
-
-### Model runtime status
-
-Below the sidebar title, `LID: CPU · Kokoro: GPU` shows each model's last confirmed
-selected runtime for the displayed session. CUDA is labeled **GPU**; absent,
-unused or legacy diagnostics show **Pending**, never an assumed CPU. Direct
-Kokoro synthesis does not use LID, so its LID field stays Pending.
-
-The row confirms a successful narration job's registered provider/device, not GPU
-utilization, all-node GPU execution, or successful LID inference. A detector can
-select a runtime and still fall back after an inference failure. Workers run per
-utterance: these labels do not mean models remain loaded. No models or probes run
-just to populate the row.
-
-A new synthesis attempt clears the previous snapshot; success replaces both
-fields together, including missing values. Failed, cancelled or timed-out work
-stays Pending. Stop, session invalidation/deletion, Off, disposal and observed
-engine/backend/settings changes clear confirmation and reject stale completion.
-Pause never confirms cancelled synthesis; a genuinely frozen cached playback
-does not create a new outcome. Repeat preserves confirmation without rerunning
-models. Unconfirmed, conflicting or expired sidebar connections show Pending.
-
-The **CPU**/**GPU** segment at the end of that row is the runtime-profile toggle
-(see [Sidebar block](#sidebar-block)); the LID/Kokoro labels keep reporting the
-last confirmed narration job, not the requested profile.
 
 ### Experimental Kokoro tone blend
 
@@ -215,6 +174,13 @@ Only owned staging files are cleaned. A failed setup has no new readiness record
 For an integrity error, inspect the reported managed directory manually before
 retrying; do not uninstall or alter your existing Kokoro environment.
 
+Doctor hashes local files and probes pinned imports/versions without loading model
+weights. An `OK` contextual line means those checks passed, not listening or LID
+accuracy acceptance. `WARN` means explicit degraded dictionary/base fallback.
+Known names/expressions and acronym policies still work without LID, but they do
+**not** satisfy automatic contextual pronunciation of previously unknown terms.
+Piper/SAPI retain bounded text-only speech with reduced pronunciation capability.
+
 ### Standalone ONNX detector (explicit, local source, inactive)
 
 ```powershell
@@ -256,36 +222,18 @@ speech falls back to the Torch set without failing and a single
 `onnx-backend-unavailable` diagnostic is logged. Existing config files without the
 setting keep using Torch.
 
-### Pre-load runtime device selection
-
-Each Python worker probes capabilities before loading the decision model or
-Kokoro. ONNX uses CUDA only when the worker's runtime advertises CUDA and a
-bounded, model-free driver probe finds a CUDA device. Otherwise it explicitly
-requests CPU. Torch checks `torch.cuda.is_available()` before loading FP32
-weights and places the model and input tensors on the same selected device.
-Direct and planned Kokoro calls both receive an explicit file-backed ONNX session;
-the library's `ONNX_PROVIDER` environment override does not control selection.
-
-Each model has an independent outcome. A recognized CUDA initialization failure
-allows at most one fresh CPU initialization; a session that silently registers
-only CPU is reported as CPU without loading it again. Invalid assets/graphs are
-not treated as accelerator failures. Inference-time session fallback is disabled:
-there is no automatic inference retry or duplicate synthesis.
-
-Planned narration keeps the existing JSON diagnostics envelope and adds only
-`kokoro-onnx-provider-cpu|cuda`, `lid-onnx-provider-cpu|cuda`, or
-`lid-torch-device-cpu|cuda` codes for successfully initialized models. Provider
-codes describe registered providers, **not proof that every graph node runs on
-GPU**. Direct calls report only Kokoro's bounded diagnostic envelope. No exception text, model
-paths or source prose is added to these diagnostics.
+## GPU (optional managed CUDA13 profile)
 
 **Existing managed environments remain on CPU by default.** `runtimeProfile` is
 `cpu` unless explicitly changed; the source LID backend default remains `torch`.
 Optional CUDA13 provisioning is separate from ordinary setup and never changes
 CPU Torch/ORT requirements. Kokoro runs in one persistent worker per plugin
-instance (see [Persistent narration model ownership](#persistent-narration-model-ownership));
+instance (see [Persistent narration model ownership](docs/architecture.md#persistent-narration-model-ownership));
 only the planned-narration LID step starts a one-shot CPU helper per utterance.
 GPU latency, numerical parity and listening quality are not promised by setup.
+
+How each worker picks CPU or CUDA before loading models is described in
+[Pre-load runtime device selection](docs/gpu-runtime.md#pre-load-runtime-device-selection).
 
 ### Optional managed CUDA13 profile (Windows CPython 3.13 AMD64)
 
@@ -376,145 +324,13 @@ the same 12 GiB free-space floor and existing-destination refusal (an existing
 `pn-onnx-gpu-venv` is left untouched). A later full `setup gpu` refuses because
 `kokoro-gpu-venv` already exists.
 
-`setup gpu` creates only `pn-onnx-gpu-venv` and `kokoro-gpu-venv` under app home.
-Downloads use anonymous HTTPS PyPI/file hosts, isolated pip, explicit hash-checked
-URLs, no dependency resolver/cache, and child-only scratch under `Temp/opencode`.
-It never co-installs CPU `onnxruntime` and `onnxruntime-gpu`: only Kokoro 0.6.1's
-CPU ORT requirement is satisfied by the exact locked GPU distribution/import.
-All other missing or incompatible dependencies fail readiness.
-The Windows probe does not eagerly execute `dlinfo`'s glibc initializer, matching
-phonemizer's Windows policy; its exact package/version/closure/origin checks remain.
-
-Qualification uses synthetic Spanish/English input and existing local-only model
-files. It checks valid nonempty LID evidence, finite nonempty Kokoro audio and CPU
-sanity comparisons, then requires **per-model profiled CUDA compute node events**.
-Provider advertisement/registration alone and memory-copy events are insufficient.
-Legitimate CPU nodes are counted separately, not treated as all-node GPU failure.
-WAV files, raw ORT profiles and a bounded report stay in the new scratch output;
-there is no playback. The environment receives identity/asset-bound qualification
-and filtered, hashed CUDA evidence only after successful checks. Failure returns
-nonzero, preserves partial output and never activates settings.
-Before any third-party dependency/model/phonemizer imports, the harness validates
-and exclusively creates `--out` beneath local `Temp/opencode`, rejects traversal
-and redirected paths, then scopes the child process's TEMP/TMP and Python's cached
-`tempfile.tempdir` to that output. This includes phonemizer's default `mkdtemp()`
-DLL-copy scratch. Prior environment values and the cache are restored on success
-or failure; the calling shell's TEMP/TMP is never changed. A failed dependency
-preflight may therefore leave a new empty output directory for inspection.
-
-Doctor separates dependency readiness from inference qualification and requested
-profile, for Kokoro and the LID separately. Each GPU environment is used only when
-it is coherent and qualified; otherwise dispatch retains that component's existing
-CPU path with a bounded diagnostic. Torch does not acquire a GPU installation. Managed native DLL files are checked against
-distribution records before `preload_dlls(directory="")` and provider enumeration;
-DLL directory handles remain alive without changing global PATH. Loaded NVIDIA
-DLL provenance is checked, not described as hermetic Windows loader isolation.
-Changed package/model file stamps invalidate the profile; the Python worker also
-rechecks distribution/native hashes and interpreter identity before loading.
-These local records are not signatures against a hostile local administrator.
-
 Activation changes only the raw `runtimeProfile` JSON field, preserving other
 settings, including unknown keys. Roll back explicitly with
 `bun .\src\cli.ts runtime-profile cpu`; keep all environments/assets for inspection.
 Mock tests do not certify real GPU compatibility, performance or audio quality.
 
-Doctor hashes local files and probes pinned imports/versions without loading model
-weights. An `OK` contextual line means those checks passed, not listening or LID
-accuracy acceptance. `WARN` means explicit degraded dictionary/base fallback.
-Known names/expressions and acronym policies still work without LID, but they do
-**not** satisfy automatic contextual pronunciation of previously unknown terms.
-Piper/SAPI retain bounded text-only speech with reduced pronunciation capability.
-
-### Persistent transport acceptance (no playback)
-
-The separate harness exercises the default Kokoro engine, private Python transport,
-Markdown planning, speech queue and real owned-cache promotion. Only the WAV player
-is replaced with a no-op. It injects CPU/ONNX or CUDA13/ONNX settings in memory;
-it never writes configuration, provisions assets or bypasses GPU readiness checks.
-
-Run only after explicitly approving local inference, from the repository root.
-Each output must be a **fresh direct child** of the existing approved
-`C:\Users\pc\AppData\Local\Temp\opencode` directory:
-
-```powershell
-bun tools/bench_persistent.ts --profile cpu --requests 3 --no-playback --out C:\Users\pc\AppData\Local\Temp\opencode\persistent-cpu-20261017-run1
-bun tools/bench_persistent.ts --profile cuda13 --requests 3 --no-playback --out C:\Users\pc\AppData\Local\Temp\opencode\persistent-cuda13-20261017-run1
-```
-
-Use a new suffix if a destination exists. Forecast: **1–3 minutes per profile**,
-hardware/readiness dependent, not a measurement. Two independently owned model sets
-can coexist; cancellation/restart constructs a third generation over the run. RAM
-and VRAM costs multiply per concurrent instance; the harness does not measure an
-exact memory peak. This is not the historical 34-minute benchmark.
-
-`summary.json` contains bounded synthetic-input character/word counts, complete
-integer PCM frame/duration/byte metrics, elapsed time, actual device codes, worker
-owner/PID/generation/request IDs and counters. First timing begins before engine
-construction; later timings include normal admission, transport, validation and
-cache promotion. No source text, raw plans, model paths or exception prose are
-recorded. WAVs use cache-owned UUID names beneath the output and are disposed after
-verification. Failed acceptance writes a partial summary and returns nonzero;
-owned cleanup is attempted on every path.
-
-Acceptance checks distinct sequential requests and sessions, one warm generation,
-Repeat without inference, interleaved independent instances, owned active
-cancellation, deletion preserving another queued session, restart without replay,
-Off and idle-worker disposal. `--idle-ms 1000` optionally tests expiry with an
-explicit test override (1000–60000 ms); without it the production five-minute
-timeout is covered only by mocked tests, not a five-minute benchmark wait.
-
-Counter semantics: `kokoroLoads` counts a successful returned Kokoro/session load;
-`detectorBuilds` counts detector objects, **not** lazy LID loads. `lidLoads` and
-`tokenizerLoads` count the successful lazy `_runtime` transition. `kokoroCreates`,
-`kokoroRuns` and `lidRuns` count actual delegated instance-method entries, including
-calls that subsequently fail. These are not accepted-request counts or native
-constructor-attempt counts (including failed accelerator fallback attempts).
-Unsupported instrumentation is `null` and fails real load-reuse acceptance, never
-silently becoming proof. Counters reset with each generation; snapshots contain
-detached read-only values, not mutable process/controller handles.
-
-The harness and telemetry are mocked-test verified only until a separate runtime
-executor runs these commands. Synthetic child pipe EOF is tested without models;
-forced host death during GPU bootstrap or a GIL-holding native hang remains unproved.
-The older benchmark's TypeScript engine leg uses unsupported non-UUID outputs and
-omits engine disposal; do not use it as persistent-worker acceptance evidence.
-Existing benchmark files and historical results are unchanged.
-
-### Derived text, limits and privacy
-
-- The original response/history remains unchanged. Markdown becomes a separate
-  bounded structural plan: headings, paragraphs, lists and quotes keep structure;
-  inline technical units retain their meanings; code blocks/tables are omitted
-  with announcements. Visible link labels/image alt text can be spoken; URLs,
-  destinations and HTML are omitted conservatively. Malformed/unclosed HTML may
-  suppress later prose rather than leak markup.
-- Narration retains at most **4000 UTF16 units**, including announcements and
-  numbering. Truncation is diagnosed; indivisible technical units and resolver
-  expansion can fail explicitly instead of being cut. Each Kokoro inference is
-  at most **510 raw phonemes**; adjacent language runs pack inside each block.
-- One existing voice slot is selected from the configured base language and kept
-  across the whole utterance. Language-specific G2P is not translation. Ambiguous,
-  missing or unusable contextual evidence falls back conservatively; softmax scores
-  are uncalibrated, and naturalness is not guaranteed.
-- Settings changes apply to **new utterances**, including changes made while idle.
-  Repeat replays the exact old cached WAV and does not reparse or run inference.
-- Inference is local-only, existing-files-only, CUDA when usable or CPU otherwise,
-  FP32 and safetensors-only for Torch, with remote
-  code disabled. It verifies the bundled model hashes once before loading per
-  synthesis, not per word. No private prose is sent to external inference services
-  or written as a full persistent source trace by default; cached audio remains
-  sensitive local content. Provisioning uses only anonymous public downloads.
-
-`OPEN_VOX_HOME` optionally chooses a different managed app home. Runtime does not
-scan scratch environments or model caches. The helper's optional `--lid-manifest`
-transport argument defaults relative to its own checkout and cannot substitute a
-different checkpoint/hash manifest. No new manual model-path setting is required.
-Wire/source-range and lifecycle acceptance details are tracked in
-[`odd/tasks/pronunciation-normalization.md`](odd/tasks/pronunciation-normalization.md).
-
-Pause is no longer a terminal command. `open-vox pause`, `resume` and `toggle` were
-removed and now fail as unknown commands; use the **Pause** button in the sidebar.
-An old `paused` entry in `config.json` is ignored and dropped on the next write.
+What `setup gpu` downloads, how qualification works and what `doctor` checks are
+described in [CUDA13 provisioning, qualification and doctor](docs/gpu-runtime.md#cuda13-provisioning-qualification-and-doctor).
 
 ## Sidebar block
 
@@ -599,20 +415,6 @@ restart. Deleting the owner session or disposing the plugin removes owned audio
 after player handles close. Repeat requests received while paused remain rejected;
 they are not retained completed responses.
 
-Speak, Repeat and Pause travel as correlated, metadata-only commands over the
-`open-vox` plugin RPC (`src/rpc.ts`): the sidebar calls its `command` method and the
-server answers with `command` events. Instance nonce, session, request
-identity and expiry guard replay on the server. Speak/Repeat also validate the
-latest message identity; Repeat checks the audio revision. Pause sends an explicit
-`pause` or `resume` action, never a toggle; the
-nonce is routing metadata, not an authentication secret. Other attached clients
-ignore unmatched challenges. No transient commands are written into shared settings.
-
-Audio is held under the isolated temporary `open-vox-audio-v1` namespace, not
-alongside models/settings. Dead-owner cleanup only recognizes its own directory
-format and skips live/reused PIDs, unknown access state and symlinks/junctions.
-Cached audio is local sensitive content, not an encrypted archive or history.
-
 For the voice, the block and the CLI share the same settings file, so a change in
 one shows up in the other within a second. The block is the TUI half of the same
 plugin (`tui/open-vox.tsx`), loaded from this checkout by the single `"plugins"`
@@ -623,103 +425,65 @@ location (falling back to OpenCode's default location) and ignores `command`
 events from another directory, or from another workspace when the event names one.
 Colors come from the active OpenCode 2.x theme.
 
-## How it works
+How sidebar commands travel to the server and where cached audio is stored:
+[Sidebar command channel and audio storage](docs/architecture.md#sidebar-command-channel-and-audio-storage).
 
-1. `src/opencode-v2.ts` subscribes only to the session events it handles and
-   ignores events from another directory or workspace. OpenCode 2.6.7 sends the
-   execution events without a location, so those are accepted only for a session
-   proven to be in this directory (by a located event of that session or, once
-   per session, by `session.get`); if that cannot be proven, nothing is narrated.
-   A response is considered final only on `session.execution.succeeded`, and only
-   the assistant message of that execution's latest step is a candidate; failed or
-   interrupted executions narrate nothing. If the turn contains injected or unknown
-   message kinds (system, synthetic, shell, compaction, location switches and
-   similar), it fails closed and narrates nothing. Repeated or replayed events and
-   reconnects never narrate the same message twice.
-2. `src/plugin.ts` admits automatic narration only after a fresh user turn is
-   observed. Separately, sidebar discovery may read bounded persisted history for
-   explicit Speak/Repeat eligibility. Historical responses never autoplay, including
-   after service re-enabling or Pause/Resume.
-3. `src/final-response.ts` accepts a message only when it is a root-session
-   assistant reply with `finish: "stop"`, a completion time, no error, no
-   summary flag, and permitted text. Tool turns, errors, aborts, compaction,
-   child sessions and malformed data are rejected.
-4. `src/markdown-narration.ts` builds a bounded derived structural plan from
-   Markdown; deterministic policies and optional pinned local token classification
-   resolve pronunciation. Piper/SAPI use a reduced flattened text representation.
-5. Engines, re-chosen on every utterance (`auto` order below):
-   - `src/kokoro-engine.ts` + `src/narration-worker.ts` + `scripts/narration_worker.py`: [Kokoro](https://github.com/thewh1teagle/kokoro-onnx)
-      (82M ONNX model, CUDA when usable or CPU).
-   - `src/piper-engine.ts`: [Piper](https://github.com/rhasspy/piper) voices
-     (`es_MX-claude-high`, `en_US-lessac-high`).
-   - Windows SAPI voices as the last resort.
-6. `src/speech-sink.ts` queues messages serially. A new user turn, a session
-   error stops the current speech; pausing freezes the playing audio and
-   cancels queued and in-flight synthesis (see Pause above). The pause flag is
-   held in memory by each plugin instance and changes only through the control
-   channel.
-7. `src/player.ts` + `scripts/player.ps1` play the cached audio through one
-   persistent `powershell.exe -STA` host (WPF `MediaPlayer`) per plugin
-   instance, started on the first narration and stopped when idle. If the host
-   cannot start or fails, that playback falls back to the one-shot
-   `SoundPlayer` path.
-8. `src/config.ts` is the shared settings file used by the plugin, the CLI and
-   the sidebar block.
+### Model runtime status
 
-### Persistent narration model ownership
+Below the sidebar title, `LID: CPU · Kokoro: GPU` shows each model's last confirmed
+selected runtime for the displayed session. CUDA is labeled **GPU**; absent,
+unused or legacy diagnostics show **Pending**, never an assumed CPU. Direct
+Kokoro synthesis does not use LID, so its LID field stays Pending.
 
-The default Kokoro engine starts one private Python worker lazily per plugin instance,
-not per chat session. Sequential requests reuse loaded models/tokenizers over bounded
-UTF-8 NDJSON pipes. Plans, text, synthesized results and blended styles are not cached
-between requests. The one-shot `scripts/kokoro_say.py` helper remains available unchanged.
+The row confirms a successful narration job's registered provider/device, not GPU
+utilization, all-node GPU execution, or successful LID inference. A detector can
+select a runtime and still fall back after an inference failure. Workers run per
+utterance: these labels do not mean models remain loaded. No models or probes run
+just to populate the row.
 
-| Event | Worker behavior |
-|-------|-----------------|
-| Voice, speed or tone changes | New request settings; unchanged idle models stay loaded |
-| Interpreter, backend, asset stamps or output-root changes | Retire the old generation before starting another |
-| Queued session cancellation/deletion | Remove that session's queued jobs; preserve other sessions' queue entries |
-| Active synthesis cancellation or Pause | Kill only this instance's worker; the next admitted request reloads |
-| Off, disposal or five minutes idle | Retire the owned worker, including when no request is active |
-| Crash, deadline or protocol fault | Fail without inference replay; wait for child close before releasing output holds |
+A new synthesis attempt clears the previous snapshot; success replaces both
+fields together, including missing values. Failed, cancelled or timed-out work
+stays Pending. Stop, session invalidation/deletion, Off, disposal and observed
+engine/backend/settings changes clear confirmation and reject stale completion.
+Pause never confirms cancelled synthesis; a genuinely frozen cached playback
+does not create a new outcome. Repeat preserves confirmation without rerunning
+models. Unconfirmed, conflicting or expired sidebar connections show Pending.
 
-Other OpenCode instances have independent controllers, pipes and model memory. There
-is no shared daemon, port, registry or cross-instance cancellation. Concurrent instances
-therefore multiply RAM/VRAM use and may still contend for the same hardware. Repeat
-plays the retained WAV without another synthesis request.
+The **CPU**/**GPU** segment at the end of that row is the runtime-profile toggle
+(see [Sidebar block](#sidebar-block)); the LID/Kokoro labels keep reporting the
+last confirmed narration job, not the requested profile.
 
-Startup and each sent request have 120-second transport bounds. Shutdown attempts a
-second owned-process kill after three seconds; disposal reports failure if close is not
-observed, rather than pretending a partial writer has exited. Startup emits `imports`,
-imports required SDK libraries serially under stdout redirection, starts the stdin EOF
-reader, then probes runtime and constructs/loads models. Preimport constructs no local
-model, tokenizer or session; ONNX/direct Kokoro does not import Torch. Optional LID
-dependency absence retains degraded detection behavior. EOF monitoring covers session
-loading and inference after imports, not the import phase. Explicit cancellation/disposal
-still terminates the owned child. Forced-host-death cleanup during imports/native hangs
-is not guaranteed; GPU preflight also precedes the monitor, and GIL-holding native code
-may delay it. There is **no all-time orphan guarantee**.
+## Derived text, limits and privacy
 
-The Windows reader-first NumPy import stall is corrected by SDK preimport, not a native
-pipe replacement or moving model loading before monitoring. The real CPU import/ready/EOF
-regression and one production-transport CPU acceptance run passed. Its first three
-different requests took 3010, 784 and 810 ms with one model/tokenizer load per generation;
-two-instance isolation, owned cancellation/restart, Repeat and shutdown also passed.
-These are descriptive timings, not a statistical comparison. GPU acceptance, real
-five-minute idle expiry and memory-release measurements remain pending. Historical failed
-reader/native-pipe evidence is preserved in the [task document](odd/tasks/persistent-narration-worker.md).
+- The original response/history remains unchanged. Markdown becomes a separate
+  bounded structural plan: headings, paragraphs, lists and quotes keep structure;
+  inline technical units retain their meanings; code blocks/tables are omitted
+  with announcements. Visible link labels/image alt text can be spoken; URLs,
+  destinations and HTML are omitted conservatively. Malformed/unclosed HTML may
+  suppress later prose rather than leak markup.
+- Narration retains at most **4000 UTF16 units**, including announcements and
+  numbering. Truncation is diagnosed; indivisible technical units and resolver
+  expansion can fail explicitly instead of being cut. Each Kokoro inference is
+  at most **510 raw phonemes**; adjacent language runs pack inside each block.
+- One existing voice slot is selected from the configured base language and kept
+  across the whole utterance. Language-specific G2P is not translation. Ambiguous,
+  missing or unusable contextual evidence falls back conservatively; softmax scores
+  are uncalibrated, and naturalness is not guaranteed.
+- Settings changes apply to **new utterances**, including changes made while idle.
+  Repeat replays the exact old cached WAV and does not reparse or run inference.
+- Inference is local-only, existing-files-only, CUDA when usable or CPU otherwise,
+  FP32 and safetensors-only for Torch, with remote
+  code disabled. It verifies the bundled model hashes once before loading per
+  synthesis, not per word. No private prose is sent to external inference services
+  or written as a full persistent source trace by default; cached audio remains
+  sensitive local content. Provisioning uses only anonymous public downloads.
 
-Low-level persistent synthesis callers must supply a new UUID-named WAV or an empty
-exclusive UUID placeholder in a caller-owned output directory and dispose the engine
-in `finally`. The older benchmark's TypeScript engine leg does not follow this lifetime
-contract; preserve its reports, but do not use that leg as persistent-worker acceptance.
-
-## Renamed from agentVoz
-
-The project used to be called agentVoz. `open-vox install` migrates a previous
-installation: it moves `%LOCALAPPDATA%\agentVoz` (settings, models, voices) to
-`%LOCALAPPDATA%\open-vox`, removes the old `agentvoz` plugin files from OpenCode,
-and keeps your other plugins. The old `AGENTVOZ_*` environment variables still
-work as a fallback for the new `OPEN_VOX_*` names.
+`OPEN_VOX_HOME` optionally chooses a different managed app home. Runtime does not
+scan scratch environments or model caches. The helper's optional `--lid-manifest`
+transport argument defaults relative to its own checkout and cannot substitute a
+different checkpoint/hash manifest. No new manual model-path setting is required.
+Wire/source-range and lifecycle acceptance details: see
+[Task documents](docs/development.md#task-documents-odd).
 
 ## Environment variables
 
@@ -737,42 +501,13 @@ These override the settings file when set:
   (`v2 ownership session=<id> ours|foreign via location|session.get`) and
   event-stream reconnects. It never records message text.
 
-## Verify locally
+## Renamed from agentVoz
 
-```powershell
-bun test
-node ./node_modules/typescript/bin/tsc --noEmit
-```
-
-Tests use fake clients and fake process spawners, with in-memory filesystem
-fixtures and isolated temporary filesystem tests. They never play audio or touch
-your OpenCode configuration.
-
-An optional smoke test drives the real player host with muted volume
-(`OV_PLAYER_MUTE=1`, no audible audio):
-
-```powershell
-$env:OV_PLAYER_SMOKE = "1"; bun test test/player.test.ts
-```
-
-### CPU vs GPU benchmark (maintainers)
-
-`tools/bench_runtime.py` times each narration step (start-up, LID load and inference, Kokoro load, phonemization,
-inference, WAV write) per profile with explicit interpreters, cold per process and warm in process, using synthetic text
-only. It never changes `runtimeProfile` or any config, and never plays audio. Start with `--preflight` and `--dry-run`,
-then run it with `--out` under `%LOCALAPPDATA%\Temp\opencode`; `tools/bench_report.py` turns the raw JSON into a
-Markdown report and a CSV. Reports contain counts and durations, never text.
-
-The report separates instrumented cold totals, unmodified Python production-worker wall time, and real
-`defaultKokoroEngine.synthesizePlan` synthesis-only timing (inside Bun plus parent wall). Engine settings are injected
-in memory: ONNX, CPU or CUDA13, fixed voices/speed, no config writes or playback. The shared real TypeScript planner
-runs before these measurements; engine timing is not whole-UI latency. `--engine-reps` and `--prod-reps` default to 1
-(preliminary), versus 5 cold repetitions and 10 timed warm iterations. Use fresh output directories for each run.
-Every run, including each warm iteration, must report the requested device for both LID and Kokoro; missing or mismatched
-evidence is retained for audit but excluded from comparisons. CUDA + CPU registered providers do not imply all-node CUDA
-placement. Process peak memory is unavailable because the Windows venv launcher is not the inference process; old numeric
-launcher peaks are ignored. GPU before/after memory is a coarse global delta, not a workload peak. Signed `untimed_worker`
-and `unattributed` residuals reconcile cold exclusive timings with parent wall; per-step medians need not sum to median totals.
+The project used to be called agentVoz. `open-vox install` migrates a previous
+installation: it moves `%LOCALAPPDATA%\agentVoz` (settings, models, voices) to
+`%LOCALAPPDATA%\open-vox`, removes the old `agentvoz` plugin files from OpenCode,
+and keeps your other plugins. The old `AGENTVOZ_*` environment variables still
+work as a fallback for the new `OPEN_VOX_*` names.
 
 ## Known limits
 
@@ -800,5 +535,37 @@ and `unattributed` residuals reconcile cold exclusive timings with parent wall; 
    (`OV_PLAYER_SMOKE=1 OV_PLAYER_MUTE=1 bun test test/player.test.ts`); it has not
    been judged by ear or in a live OpenCode session.
 - Event freshness is bounded by observation: a delayed historical user update
-  could in theory look fresh. Real-host traces are in
-  [`odd/tasks/bootstrap.md`](odd/tasks/bootstrap.md).
+  could in theory look fresh. Real-host traces: see
+  [Task documents](docs/development.md#task-documents-odd).
+
+## Verify locally
+
+```powershell
+bun test
+node ./node_modules/typescript/bin/tsc --noEmit
+```
+
+Tests use fake clients and fake process spawners, with in-memory filesystem
+fixtures and isolated temporary filesystem tests. They never play audio or touch
+your OpenCode configuration.
+
+An optional smoke test drives the real player host with muted volume
+(`OV_PLAYER_MUTE=1`, no audible audio):
+
+```powershell
+$env:OV_PLAYER_SMOKE = "1"; bun test test/player.test.ts
+```
+
+Runtime benchmarks and no-playback acceptance runs for maintainers are in
+[Benchmarks and acceptance](docs/benchmarks-and-acceptance.md).
+
+## Further documentation
+
+- [Architecture](docs/architecture.md): how narration works end to end, the
+  persistent Kokoro worker, and the sidebar command channel and audio storage.
+- [GPU runtime internals](docs/gpu-runtime.md): pre-load CPU/CUDA device selection,
+  and CUDA13 provisioning, qualification and doctor checks.
+- [Benchmarks and acceptance](docs/benchmarks-and-acceptance.md): persistent
+  transport acceptance, recorded acceptance evidence and the CPU vs GPU benchmark.
+- [Development](docs/development.md): testing in an isolated OpenCode config, task
+  documents under `odd/`, and an earlier branch note.
