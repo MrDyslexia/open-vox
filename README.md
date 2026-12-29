@@ -282,7 +282,9 @@ paths or source prose is added to these diagnostics.
 **Existing managed environments remain on CPU by default.** `runtimeProfile` is
 `cpu` unless explicitly changed; the source LID backend default remains `torch`.
 Optional CUDA13 provisioning is separate from ordinary setup and never changes
-CPU Torch/ORT requirements. Workers still start per utterance, not persistently.
+CPU Torch/ORT requirements. Kokoro runs in one persistent worker per plugin
+instance (see [Persistent narration model ownership](#persistent-narration-model-ownership));
+only the planned-narration LID step starts a one-shot CPU helper per utterance.
 GPU latency, numerical parity and listening quality are not promised by setup.
 
 ### Optional managed CUDA13 profile (Windows CPython 3.13 AMD64)
