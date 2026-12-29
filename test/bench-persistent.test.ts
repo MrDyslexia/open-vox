@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parseArguments, reserveOutput, runBenchmark, waveMetrics } from "../tools/bench_persistent";
@@ -8,6 +8,7 @@ import type { WorkerSnapshot } from "../src/narration-worker";
 import type { Engine, SpeechProcess } from "../src/speech-sink";
 
 const scratch = join(tmpdir(), "opencode");
+mkdirSync(scratch, { recursive: true });
 function pcm() {
   const b = Buffer.alloc(48); b.write("RIFF"); b.writeUInt32LE(40, 4); b.write("WAVEfmt ", 8);
   b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(24000, 24);
