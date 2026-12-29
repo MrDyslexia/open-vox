@@ -1,13 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { CONTROL_TTL, decodeCommand, encodeCommand, nextPlaybackSpeed, speedAction,
-  type ControlAction, type ControlMessage, type PlaybackSpeed, type ModelDevice } from "./repeat-control";
+import { CONTROL_TTL, decodeCommand, encodeCommand, nextPlaybackSpeed, profileAction, speedAction,
+  type ControlAction, type ControlMessage, type PlaybackSpeed, type ModelDevice, type RuntimeProfile } from "./repeat-control";
 
 /** Confirmed instance state only; undefined is neutral, never an optimistic On/Off. */
-export type SidebarView = { paused: boolean | undefined; enabled: boolean | undefined; canControl: boolean; canRepeat: boolean; canSpeak?: boolean; playbackSpeed: PlaybackSpeed | undefined; lidDevice?: ModelDevice; kokoroDevice?: ModelDevice };
+export type SidebarView = { paused: boolean | undefined; enabled: boolean | undefined; canControl: boolean; canRepeat: boolean; canSpeak?: boolean; playbackSpeed: PlaybackSpeed | undefined; lidDevice?: ModelDevice; kokoroDevice?: ModelDevice;
+  runtimeProfile?: RuntimeProfile; gpuAvailable?: boolean; gpuReason?: string };
 export const sameView = (a: SidebarView, b: SidebarView) =>
   a.paused === b.paused && a.enabled === b.enabled && a.canControl === b.canControl && a.canRepeat === b.canRepeat &&
   a.playbackSpeed === b.playbackSpeed && a.canSpeak === b.canSpeak &&
-  a.lidDevice === b.lidDevice && a.kokoroDevice === b.kokoroDevice;
+  a.lidDevice === b.lidDevice && a.kokoroDevice === b.kokoroDevice &&
+  a.runtimeProfile === b.runtimeProfile && a.gpuAvailable === b.gpuAvailable && a.gpuReason === b.gpuReason;
+
+/** Compact CPU/GPU control below the device row: confirmed profile only; GPU unavailable mutes CPU. */
+export const profileToggle = (view: SidebarView): { label: "CPU" | "GPU" | "CPU/GPU"; muted: boolean; clickable: boolean } => ({
+  label: view.runtimeProfile === "cuda13" ? "GPU" : view.runtimeProfile === "cpu" ? "CPU" : "CPU/GPU",
+  muted: view.runtimeProfile === undefined || (view.runtimeProfile === "cpu" && view.gpuAvailable !== true),
+  clickable: view.canControl && view.runtimeProfile !== undefined,
+});
 
 export const deviceLabel = (view: Pick<SidebarView, "lidDevice" | "kokoroDevice">) => {
   const label = (device: ModelDevice | undefined) => device === "cpu" ? "CPU" : device === "gpu" ? "GPU" : "Pending";
@@ -74,7 +83,8 @@ export function createRepeatUi(options: {
     else if (status && status.expires > now() && status.instance === m.instance)
       status = { ...status, paused: m.paused, enabled: m.enabled, playbackSpeed: m.playbackSpeed,
         revision: m.revision, messageID: m.messageID, busy: m.busy,
-        lidDevice: m.lidDevice, kokoroDevice: m.kokoroDevice };
+        lidDevice: m.lidDevice, kokoroDevice: m.kokoroDevice,
+        runtimeProfile: m.runtimeProfile, gpuAvailable: m.gpuAvailable, gpuReason: m.gpuReason };
     options.onChange();
   });
   /** The confirmed status for this session, or undefined when nothing validated and unexpired exists. */
@@ -93,6 +103,9 @@ export function createRepeatUi(options: {
       playbackSpeed: current ? current.playbackSpeed ?? 1 : undefined,
       ...(current?.enabled !== false && current?.lidDevice ? { lidDevice: current.lidDevice } : {}),
       ...(current?.enabled !== false && current?.kokoroDevice ? { kokoroDevice: current.kokoroDevice } : {}),
+      // Profile is shared config, shown even while this instance is Off.
+      ...(current?.runtimeProfile ? { runtimeProfile: current.runtimeProfile, gpuAvailable: current.gpuAvailable === true } : {}),
+      ...(current?.runtimeProfile && current.gpuReason ? { gpuReason: current.gpuReason } : {}),
       canControl: !!current && !sending,
       canRepeat: !!current && !sending && current.enabled !== false && !current.paused && current.revision! > 0,
       canSpeak: !!current && !sending && current.enabled !== false && !current.paused && !current.busy &&
@@ -156,6 +169,19 @@ export function createRepeatUi(options: {
       const current = view(sessionID);
       if (!canSetSpeed(current)) return;
       await control(sessionID, speedAction(nextPlaybackSpeed(current.playbackSpeed)));
+    },
+    /**
+     * Requests the opposite confirmed profile. CPU is always requested; GPU only when the instance
+     * reported it available, otherwise nothing is sent and the reason is returned for a toast.
+     * Undefined when there is no confirmed profile to toggle.
+     */
+    async toggleProfile(sessionID: string): Promise<{ refused?: string } | undefined> {
+      const current = view(sessionID);
+      if (!profileToggle(current).clickable) return undefined;
+      if (current.runtimeProfile === "cpu" && current.gpuAvailable !== true)
+        return { refused: current.gpuReason ?? "GPU is not available." };
+      await control(sessionID, profileAction(current.runtimeProfile === "cuda13" ? "cpu" : "cuda13"));
+      return {};
     },
     async repeat(sessionID: string): Promise<void> {
       if (!available(sessionID)) return;

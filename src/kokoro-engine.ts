@@ -12,7 +12,7 @@ import type { Language } from "./speech-text";
 import { LID_MANIFEST_PATH, narrationPaths } from "./narration-assets";
 import { createNarrationRuntimeSource, type NarrationRuntime } from "./narration-runtime";
 import type { ModelDevices } from "./repeat-control";
-import { selectGpuPython } from "./gpu-runtime";
+import { selectGpuPython, type GpuReadDeps, type RuntimeProfile } from "./gpu-runtime";
 import { NarrationWorker, type WorkerOptions } from "./narration-worker";
 
 export type KokoroPaths = {
@@ -42,6 +42,8 @@ export type KokoroConfig = KokoroPaths & {
   unlink: (file: string) => void;
   /** Production enables private persistent transport. Omit only for legacy one-shot Runner callers. */
   worker?: WorkerOptions;
+  /** Optional isolated resolver seam; production uses the one-shot CPU subprocess. */
+  resolvePlanForGpu?: typeof resolvePlanInCpu;
   /** Optional read-only asset identity injection for deterministic tests. */
   workerIdentity?: (paths: string[]) => string;
   /** Requested backend/profile, including a selection that currently falls back to the same CPU tuple. */
@@ -50,6 +52,62 @@ export type KokoroConfig = KokoroPaths & {
 
 export type KokoroSettings = Pick<KokoroPaths, "voices" | "speed" | "toneVoice" | "toneWeight">;
 export const DEFAULT_KOKORO_VOICES: Record<Language, string> = DEFAULT_CONFIG.voices;
+
+const RESOLVED_PLAN_BYTES = 1024 * 1024;
+
+/** Resolve one plan in its isolated CPU LID interpreter; only the validated bounded envelope crosses to Kokoro. */
+function resolvePlanInCpu(
+  command: string,
+  args: string[],
+  input: string,
+  signal: AbortSignal,
+  onSpawn: (child: ReturnType<typeof spawn>) => void,
+): Promise<any> {
+  if (Buffer.byteLength(input, "utf8") > RESOLVED_PLAN_BYTES || signal.aborted) return Promise.reject(new Error("plan-resolution-cancelled"));
+  return new Promise((resolvePlan, reject) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: {
+        ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
+        HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", HF_HUB_DISABLE_TELEMETRY: "1",
+        HF_HUB_DISABLE_PROGRESS_BARS: "1", DO_NOT_TRACK: "1", HF_HUB_DISABLE_IMPLICIT_TOKEN: "1",
+        HF_TOKEN: "", HUGGING_FACE_HUB_TOKEN: "", PYTHONNOUSERSITE: "1", CUDA_VISIBLE_DEVICES: "",
+      } });
+    } catch { reject(new Error("plan-resolution-start-failed")); return; }
+    onSpawn(child);
+    if (!child.stdin || !child.stdout) { child.kill(); reject(new Error("plan-resolution-start-failed")); return; }
+    const chunks: Buffer[] = [];
+    let bytes = 0, overflow = false, settled = false;
+    const timer = setTimeout(() => { overflow = true; child.kill(); }, 120_000);
+    const finish = (error?: Error, value?: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      if (error) reject(error); else resolvePlan(value);
+    };
+    const abort = () => { child.kill(); finish(new Error("plan-resolution-cancelled")); };
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) { abort(); return; }
+    child.stdout.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > RESOLVED_PLAN_BYTES) { overflow = true; child.kill(); return; }
+      chunks.push(Buffer.from(chunk));
+    });
+    child.once("error", () => finish(new Error("plan-resolution-start-failed")));
+    child.once("close", code => {
+      if (overflow) { finish(new Error("plan-resolution-too-large")); return; }
+      if (code !== 0) { finish(new Error("plan-resolution-failed")); return; }
+      try {
+        const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!value || typeof value !== "object" || value.resolvedSchemaVersion !== 1 || value.synthesisReady !== true) throw Error();
+        finish(undefined, value);
+      } catch { finish(new Error("plan-resolution-invalid")); }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input.endsWith("\n") ? input : `${input}\n`, "utf8");
+  });
+}
 
 /** Locates the Kokoro venv, model and voices under `root`; undefined when anything is missing. */
 export function resolveKokoro(
@@ -77,19 +135,27 @@ export function kokoroEngine(config: KokoroConfig): Engine {
   const run: Runner = worker ? (cmd, args, input) => {
     if (cmd === "powershell.exe") return config.run(cmd, args, input);
     const value = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const splitPython = value("--resolve-python");
+    const splitBackend = value("--resolve-backend");
+    const splitManifest = value("--resolve-lid-manifest");
+    const splitDir = value("--resolve-lid-dir");
+    const splitHome = value("--resolve-app-home");
     const wav = value("--out")!;
     const root = dirname(resolve(wav));
     const dynamic = new Set(["--voice", "--lang", "--speed", "--out", "--tone-voice", "--tone-weight"]);
+    const splitArgs = new Set(["--resolve-python", "--resolve-backend", "--resolve-lid-manifest", "--resolve-lid-dir", "--resolve-app-home"]);
     const launchArgs: string[] = [];
     for (let i = 0; i < args.length; i++) {
       if (dynamic.has(args[i]!)) { i++; continue; }
+      if (splitArgs.has(args[i]!)) { i++; continue; }
       if (args[i] === "--plan-json") continue;
       launchArgs.push(args[i]!);
     }
     launchArgs.push("--output-root", root);
     const paths = [cmd, config.modelPath, config.voicesPath, config.script,
       ...relevantWorkerAssets(config.script), ...[value("--lid-manifest"), value("--lid-dir")].filter((p): p is string => !!p)];
-    if (args.includes("--plan-json") && config.appHome && !value("--lid-dir")) {
+    if (args.includes("--plan-json") && splitPython) paths.push(splitPython, splitManifest ?? "", splitDir ?? "", splitHome ?? "");
+    if (args.includes("--plan-json") && config.appHome && !value("--lid-dir") && !splitPython) {
       const torch = narrationPaths(config.appHome);
       paths.push(torch.model, torch.marker);
     }
@@ -101,11 +167,42 @@ export function kokoroEngine(config: KokoroConfig): Engine {
     // Readiness still runs in the existing runtime selectors on EVERY admission. No profile-only cache.
     const identity = JSON.stringify([cmd, launchArgs, config.workerRuntimeIdentity?.(),
       (config.workerIdentity ?? workerAssetIdentity)(paths)]);
-    return worker.request({ command: cmd, args: launchArgs, identity }, {
+    const launch = { command: cmd, args: launchArgs, identity };
+    const request = {
       mode: args.includes("--plan-json") ? "plan" : "text", input: args.includes("--plan-json") ? JSON.parse(input!) : input,
       output: resolve(wav), voice: value("--voice")!, lang: value("--lang")!, speed: Number(value("--speed")),
       toneVoice: value("--tone-voice") ?? "", toneWeight: Number(value("--tone-weight") ?? 0),
-    });
+    };
+    if (!splitPython || request.mode !== "plan") return worker.request(launch, request);
+
+    const resolverArgs = ["-I", "-B", "-X", "utf8", config.script, "--resolve-plan",
+      "--lid-backend", splitBackend ?? "torch", "--lid-manifest", splitManifest ?? ""];
+    if (splitHome) resolverArgs.push("--app-home", splitHome);
+    if (splitDir) resolverArgs.push("--lid-dir", splitDir);
+    const controller = new AbortController();
+    let resolverChild: ReturnType<typeof spawn> | undefined;
+    let active: SpeechProcess | undefined;
+    let resolved: any;
+    let killed = false;
+    const exited = (async () => {
+      try {
+        resolved = await (config.resolvePlanForGpu ?? resolvePlanInCpu)(splitPython, resolverArgs, input ?? "", controller.signal,
+          child => { resolverChild = child; });
+        if (killed) return 1;
+        active = worker.request(launch, { ...request, mode: "resolved", input: resolved });
+        return await active.exited;
+      } catch {
+        return killed ? 1 : 2;
+      }
+    })();
+    return {
+      exited,
+      devices: () => {
+        const current = active?.devices?.();
+        return resolved && current ? { lid: "cpu", ...current } : current;
+      },
+      kill: () => { killed = true; controller.abort(); resolverChild?.kill(); active?.kill(); },
+    };
   } : config.run;
   const make = (plan: boolean) => wavEngine({
     run,
@@ -121,7 +218,8 @@ export function kokoroEngine(config: KokoroConfig): Engine {
       const toneArgs = plan && donor && validToneVoice(donor) && validToneWeight(weight) && weight > 0
         ? ["--tone-voice", donor, "--tone-weight", String(weight)] : [];
       const runtime = plan ? config.narrationRuntime?.() : undefined;
-      const python = plan ? runtime?.python ?? config.narrationPython?.() ?? config.python : config.directPython?.() ?? config.python;
+      const python = plan ? runtime?.kokoroPython ?? runtime?.python ?? config.narrationPython?.() ?? config.python : config.directPython?.() ?? config.python;
+      const split = plan && !!runtime?.kokoroPython;
       const managedGpu = ["pn-onnx-gpu-venv", "kokoro-gpu-venv"].includes(win32.basename(win32.dirname(win32.dirname(python))));
       return {
         cmd: python,
@@ -138,9 +236,13 @@ export function kokoroEngine(config: KokoroConfig): Engine {
           "--out", wav,
           ...toneArgs,
           ...(plan ? ["--plan-json", ...(config.appHome ? ["--app-home", config.appHome] : []),
-            "--lid-manifest", runtime?.lidManifest ?? config.lidManifest ?? LID_MANIFEST_PATH,
-            ...(runtime?.backend === "onnx" && runtime.lidDirectory
-              ? ["--lid-backend", "onnx", "--lid-dir", runtime.lidDirectory] : [])] : []),
+            ...(split ? ["--lid-backend", "none", "--resolve-python", runtime!.python,
+              "--resolve-backend", runtime!.backend, "--resolve-lid-manifest", runtime!.lidManifest,
+              ...(runtime!.lidDirectory ? ["--resolve-lid-dir", runtime!.lidDirectory] : []),
+              ...(config.appHome ? ["--resolve-app-home", config.appHome] : [])]
+              : ["--lid-manifest", runtime?.lidManifest ?? config.lidManifest ?? LID_MANIFEST_PATH,
+                ...(runtime?.backend === "onnx" && runtime.lidDirectory
+                  ? ["--lid-backend", "onnx", "--lid-dir", runtime.lidDirectory] : [])])] : []),
         ],
       };
     },
@@ -241,6 +343,17 @@ export function narrationRunner(onDiagnostic: (code: string) => void = () => {})
   };
 }
 
+/**
+ * Direct (unplanned) Kokoro interpreter: the Kokoro GPU env under cuda13 when it is qualified,
+ * independent of the LID backend; otherwise undefined (the CPU Kokoro venv) with a bounded code.
+ */
+export function selectDirectKokoroPython(root: string, profile: RuntimeProfile, onDiagnostic?: (code: string) => void, gpuDeps?: GpuReadDeps): string | undefined {
+  if (profile !== "cuda13") return undefined;
+  const selected = selectGpuPython(root, "kokoro", profile, gpuDeps);
+  if (!selected) { try { onDiagnostic?.("gpu-profile-unavailable"); } catch {} }
+  return selected;
+}
+
 export function defaultKokoroEngine(
   env: Record<string, string | undefined> = process.env,
   getConfig: () => import("./config").Config = createConfigReader(),
@@ -260,16 +373,7 @@ export function defaultKokoroEngine(
       root, backend: () => getConfig().narrationBackend, profile: () => getConfig().runtimeProfile,
       fallbackPython: paths.python, onDiagnostic,
     }),
-    directPython: () => {
-      const config = getConfig();
-      if (config.narrationBackend !== "onnx") {
-        if (config.runtimeProfile === "cuda13") { try { onDiagnostic?.("gpu-profile-requires-onnx"); } catch {} }
-        return undefined;
-      }
-      const selected = selectGpuPython(root, "kokoro", config.runtimeProfile);
-      if (config.runtimeProfile === "cuda13" && !selected) { try { onDiagnostic?.("gpu-profile-unavailable"); } catch {} }
-      return selected;
-    },
+    directPython: () => selectDirectKokoroPython(root, getConfig().runtimeProfile, onDiagnostic),
     // Environment variables stay as explicit overrides on top of the shared config file.
     settings: () => {
       const config = getConfig();

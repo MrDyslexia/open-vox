@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  DEFAULT_CONFIG, KOKORO_VOICES, appHome, createConfigReader, kokoroLanguageCode, parseConfig, readConfig, writeConfig, writeRuntimeProfile,
+  DEFAULT_CONFIG, KOKORO_VOICES, appHome, createConfigReader, kokoroLanguageCode, parseConfig, readConfig, runtimeProfileRefusal, writeConfig, writeRuntimeProfile,
   type ConfigFs,
 } from "../src/config";
 
@@ -188,5 +188,27 @@ describe("appHome", () => {
     expect(appHome({ OPEN_VOX_HOME: "D:\\x", AGENTVOZ_HOME: "D:\\old", LOCALAPPDATA: "C:\\L" })).toBe("D:\\x");
     expect(appHome({ AGENTVOZ_HOME: "D:\\old", LOCALAPPDATA: "C:\\L" })).toBe("D:\\old");
     expect(appHome({ LOCALAPPDATA: "C:\\L" })).toBe("C:\\L\\open-vox");
+  });
+});
+
+describe("runtime profile gate", () => {
+  test("cpu is always allowed and never inspects the GPU", () => {
+    let calls = 0;
+    expect(runtimeProfileRefusal("cpu", () => { calls++; return { qualified: false, code: "x" }; })).toBeUndefined();
+    expect(calls).toBe(0);
+  });
+  test("cuda13 needs only the Kokoro GPU qualification, whatever the LID backend", () => {
+    // The gate no longer reads the backend: a qualified Kokoro GPU env suffices with torch or onnx.
+    let calls = 0;
+    expect(runtimeProfileRefusal("cuda13", () => { calls++; return { qualified: true, code: "qualified-cuda13" }; })).toBeUndefined();
+    expect(calls).toBe(1);
+  });
+  test("cuda13 is refused with the Kokoro qualification code when Kokoro is not qualified", () => {
+    expect(runtimeProfileRefusal("cuda13", () => ({ qualified: false, code: "gpu-dependencies-unavailable" })))
+      .toBe("Kokoro GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor");
+    expect(runtimeProfileRefusal("cuda13", () => ({ qualified: false, code: "gpu-profile-unqualified" })))
+      .toBe("Kokoro GPU not qualified (gpu-profile-unqualified): see open-vox doctor");
+    expect(runtimeProfileRefusal("cuda13", () => { throw new Error("boom"); }))
+      .toBe("Kokoro GPU not qualified (gpu-status-unavailable): see open-vox doctor");
   });
 });

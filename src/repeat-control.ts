@@ -14,8 +14,28 @@ export function modelDevices(value: unknown): ModelDevices {
     ...(isModelDevice(kokoro) ? { kokoro } : {}) };
 }
 /** Runtime actions a TUI may request. New actions are added here and nowhere else in the wire format. */
-export const CONTROL_ACTIONS = ["pause", "resume", "disable", "enable", "speed:1", "speed:1.5", "speed:2"] as const;
+export const CONTROL_ACTIONS = ["pause", "resume", "disable", "enable", "speed:1", "speed:1.5", "speed:2",
+  "profile:cpu", "profile:cuda13"] as const;
 export type ControlAction = (typeof CONTROL_ACTIONS)[number];
+
+/** Persisted model runtime profile (config `runtimeProfile`); same values as `open-vox runtime-profile`. */
+export type RuntimeProfile = "cpu" | "cuda13";
+export const isRuntimeProfile = (v: unknown): v is RuntimeProfile => v === "cpu" || v === "cuda13";
+export type ProfileAction = Extract<ControlAction, `profile:${string}`>;
+export const profileAction = (profile: RuntimeProfile): ProfileAction => `profile:${profile}`;
+/** Explicit target profile, or undefined for every other action. */
+export const profileOfAction = (action: ControlAction): RuntimeProfile | undefined =>
+  action === "profile:cpu" ? "cpu" : action === "profile:cuda13" ? "cuda13" : undefined;
+/** Status fields of the runtime profile: current value, whether CUDA13 may be activated, and why not. */
+export type RuntimeStatus = { runtimeProfile: RuntimeProfile; gpuAvailable: boolean; gpuReason?: string };
+const reason = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 200;
+/** Copy only validated fields; an invalid host reader publishes none of them. */
+export function runtimeStatus(value: unknown): Partial<RuntimeStatus> {
+  if (!value || typeof value !== "object") return {};
+  const { runtimeProfile, gpuAvailable, gpuReason } = value as RuntimeStatus;
+  if (!isRuntimeProfile(runtimeProfile) || typeof gpuAvailable !== "boolean") return {};
+  return { runtimeProfile, gpuAvailable, ...(!gpuAvailable && reason(gpuReason) ? { gpuReason } : {}) };
+}
 
 /** Closed playback multipliers for retained WAV audio, unrelated to config synthesis speed. */
 export const PLAYBACK_SPEEDS = [1, 1.5, 2] as const;
@@ -47,6 +67,10 @@ export type ControlMessage = {
   playbackSpeed?: PlaybackSpeed;
   lidDevice?: ModelDevice;
   kokoroDevice?: ModelDevice;
+  /** Absent in older status messages: the sidebar profile control stays unconfirmed. */
+  runtimeProfile?: RuntimeProfile;
+  gpuAvailable?: boolean;
+  gpuReason?: string;
   requestID?: string;
   action?: ControlAction;
 };
@@ -71,6 +95,9 @@ export function decodeCommand(command: unknown): ControlMessage | undefined {
       if (m.playbackSpeed !== undefined && !isPlaybackSpeed(m.playbackSpeed)) return;
       if (m.lidDevice !== undefined && !isModelDevice(m.lidDevice)) return;
       if (m.kokoroDevice !== undefined && !isModelDevice(m.kokoroDevice)) return;
+      if (m.runtimeProfile !== undefined && !isRuntimeProfile(m.runtimeProfile)) return;
+      if (m.gpuAvailable !== undefined && typeof m.gpuAvailable !== "boolean") return;
+      if (m.gpuReason !== undefined && !reason(m.gpuReason)) return;
       return { ...m, enabled: m.enabled ?? true, playbackSpeed: m.playbackSpeed ?? 1 };
     }
     if (m.kind === "repeat" && id(m.requestID)) return m;
@@ -92,6 +119,8 @@ export function createRepeatControl(options: {
   /** Hosts without a runtime rate reader report the compatible 1x default. */
   getPlaybackSpeed?: () => PlaybackSpeed;
   devices?: (sessionID: string) => ModelDevices | undefined;
+  /** Runtime profile and CUDA13 availability; hosts without it publish no profile fields. */
+  runtime?: () => RuntimeStatus | undefined;
   /** Applies a validated control action to the instance state; failures stay inside the host hook. */
   control?: (action: ControlAction) => void | Promise<void>;
   repeat: (sessionID: string, revision: number, expires: number) => Promise<void>;
@@ -133,6 +162,8 @@ export function createRepeatControl(options: {
               messageID: target?.messageID, busy: target?.busy,
               paused: options.isPaused(), enabled: options.isEnabled?.() ?? true,
               lidDevice: devices.lid, kokoroDevice: devices.kokoro,
+              // A failing profile reader omits the fields; it never suppresses the status reply.
+              ...runtimeStatus((() => { try { return options.runtime?.(); } catch { return undefined; } })()),
               // An invalid host reader must never publish an undecodable rate.
               playbackSpeed: isPlaybackSpeed(speed) ? speed : 1, expires: m.expires }));
           } finally { publishing = false; }

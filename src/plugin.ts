@@ -4,11 +4,14 @@ import type { Hooks, Plugin } from "@opencode-ai/plugin";
 import { selectFinalResponse, selectLatestPersisted, validID, type MessageData, type Selection } from "./final-response";
 import { defaultKokoroEngine } from "./kokoro-engine";
 import { defaultPiperEngine } from "./piper-engine";
-import { createConfigReader, readConfig, type ConfigReader } from "./config";
+import { appHome, configPath, createConfigReader, readConfig, runtimeProfileRefusal, writeRuntimeProfile,
+  type Config, type ConfigReader, type GpuQualification } from "./config";
+import { inspectGpuRole } from "./gpu-runtime";
 import { createSpeechSink, sapiEngine, type Engine, type SpeechSink, type SpeechSinkOptions } from "./speech-sink";
 import { createPlayer } from "./player";
 import { AudioCache, type AudioStore } from "./audio-cache";
-import { createRepeatControl, isPlaybackSpeed, speedOfAction, type PlaybackSpeed } from "./repeat-control";
+import { createRepeatControl, isPlaybackSpeed, profileOfAction, speedOfAction, type PlaybackSpeed,
+  type RuntimeProfile, type RuntimeStatus } from "./repeat-control";
 import { flattenNarrationPlan } from "./narration-plan";
 
 type Result<T> = { data?: T; error?: unknown };
@@ -306,6 +309,58 @@ export function createPauseState(onPause: () => void, onResume?: () => void,
   };
 }
 
+export type RuntimeProfileControl = {
+  status: () => RuntimeStatus;
+  /** Applies the profile, or returns why it was refused; a refusal never writes config. */
+  set: (profile: RuntimeProfile) => string | undefined;
+};
+
+/**
+ * Sidebar runtime-profile control with the same gate as `open-vox runtime-profile`
+ * (`runtimeProfileRefusal`) and the same single-field writer (`writeRuntimeProfile`).
+ * Status polls reuse a recent GPU inspection; a click always inspects again.
+ */
+export function createRuntimeProfileControl(options: {
+  config: () => Config;
+  /** Kokoro GPU environment status: the only qualification cuda13 requires. */
+  gpuStatus: () => GpuQualification;
+  write: (profile: RuntimeProfile) => void;
+  invalidate?: () => void;
+  log?: (message: string) => void;
+  ttlMs?: number;
+  now?: () => number;
+}): RuntimeProfileControl {
+  const now = options.now ?? Date.now, ttl = options.ttlMs ?? 5000;
+  let cached: { at: number; value: GpuQualification } | undefined;
+  const inspect = (): GpuQualification => {
+    let value: GpuQualification;
+    try { value = options.gpuStatus(); } catch { value = { qualified: false, code: "gpu-status-unavailable" }; }
+    cached = { at: now(), value };
+    return value;
+  };
+  const recent = () => cached && now() - cached.at < ttl ? cached.value : inspect();
+  return {
+    status() {
+      const config = options.config();
+      const refusal = runtimeProfileRefusal("cuda13", recent);
+      return { runtimeProfile: config.runtimeProfile, gpuAvailable: !refusal, ...(refusal ? { gpuReason: refusal } : {}) };
+    },
+    set(profile) {
+      const config = options.config();
+      const refusal = runtimeProfileRefusal(profile, inspect);
+      if (refusal) { options.log?.(`runtime profile ${profile} refused: ${refusal}`); return refusal; }
+      if (config.runtimeProfile === profile) return undefined;
+      try { options.write(profile); }
+      catch (error) {
+        options.log?.(`runtime profile ${profile} not written: ${error instanceof Error ? error.message : String(error)}`);
+        return "config.json could not be updated";
+      } finally { options.invalidate?.(); }
+      options.log?.(`runtime profile set to ${profile}`);
+      return undefined;
+    },
+  };
+}
+
 /** Stop owned work before invalidation; a failing step must not skip the next. */
 export function disableService(sink: SpeechSink, cache?: Pick<AudioStore, "clear">): void {
   try { sink.stop(); } catch {}
@@ -317,7 +372,7 @@ const pauseSink = (sink: SpeechSink) => (sink.pause ? sink.pause() : sink.stop()
 
 export function createOpenVox(client: Client, directory: string, sink: SpeechSink,
   pause: PauseState = createPauseState(() => pauseSink(sink), () => sink.resume?.(), { onDisable: () => disableService(sink) }),
-  controlOptions?: { publish: (command: string) => Promise<void>; instance?: string }): Hooks {
+  controlOptions?: { publish: (command: string) => Promise<void>; instance?: string; profile?: RuntimeProfileControl }): Hooks {
   const coordinator = createCoordinator(client, directory, sink, {
     isPaused: pause.isPaused, isEnabled: pause.isEnabled,
     onInvalidate: (sessionID, deleted) => {
@@ -326,7 +381,9 @@ export function createOpenVox(client: Client, directory: string, sink: SpeechSin
       else sink.stop();
     },
   });
-  const control = controlOptions && createRepeatControl({ ...controlOptions,
+  const profile = controlOptions?.profile;
+  const control = controlOptions && createRepeatControl({ publish: controlOptions.publish, instance: controlOptions.instance,
+    runtime: profile && (() => profile.status()),
     view: coordinator.view,
     refresh: coordinator.refresh,
     status: () => sink.status?.(), isPaused: pause.isPaused, isEnabled: pause.isEnabled,
@@ -342,6 +399,9 @@ export function createOpenVox(client: Client, directory: string, sink: SpeechSin
     },
     getPlaybackSpeed: pause.getPlaybackSpeed,
     control: (action) => {
+      // Profile changes are shared config, independent of Pause/Off; refusals leave config untouched.
+      const target = profileOfAction(action);
+      if (target !== undefined) { profile?.set(target); return; }
       const speed = speedOfAction(action);
       if (speed !== undefined) pause.setPlaybackSpeed(speed);
       else if (action === "resume" && pause.isPaused()) {
@@ -571,8 +631,13 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
       },
     },
   } : (client as unknown as Client);
+  // Same gate and single-field writer as `open-vox runtime-profile`; requests arrive on the tui.command.execute bus.
+  const profile = createRuntimeProfileControl({ config, invalidate: () => config.invalidate(), log,
+    gpuStatus: () => inspectGpuRole(appHome(process.env), "kokoro"),
+    write: (next) => { writeRuntimeProfile(next, configPath(process.env)); } });
   const hooks = createOpenVox(traced, directory, withPause(logged, isPaused, pause.isEnabled), pause, {
     instance: cache?.instance,
+    profile,
     publish: async (command) => {
       const result = await client.tui.publish({ query: { directory },
         body: { type: "tui.command.execute", properties: { command } }, signal: AbortSignal.timeout(2000) });

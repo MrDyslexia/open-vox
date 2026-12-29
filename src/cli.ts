@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEFAULT_CONFIG, KOKORO_VOICES, MAX_SPEED, MIN_SPEED, appHome, configPath, readConfig, writeConfig, writeRuntimeProfile, validToneVoice, validToneWeight,
+  DEFAULT_CONFIG, KOKORO_VOICES, MAX_SPEED, MIN_SPEED, appHome, configPath, readConfig, runtimeProfileRefusal, writeConfig, writeRuntimeProfile, validToneVoice, validToneWeight,
   type Config, type ConfigPatch, type EngineName,
 } from "./config";
 import { envValue, legacyHomeMigration } from "./brand";
@@ -15,7 +15,7 @@ import { nodeDownload, nodeRun, nodeNarrationDownload, nodeNarrationFs, nodeNarr
 import { assertLidDirectory, fileFingerprint, inspectNarration, type NarrationReadiness } from "./narration-assets";
 import { assertOnnxLidStructure, inspectNarrationOnnx } from "./narration-onnx-assets";
 import { nodeNarrationOnnxFs, onnxProbeArgs, setupNarrationOnnx } from "./setup-onnx";
-import { inspectGpuProfile } from "./gpu-runtime";
+import { inspectGpuProfile, type GpuProfileStatus, type GpuRoleStatus } from "./gpu-runtime";
 import { nodeSetupGpu } from "./setup-gpu";
 
 export type CliDeps = {
@@ -34,8 +34,8 @@ export type CliDeps = {
   say: (text: string) => Promise<void>;
   /** Moves the pre-rename data folder to its new location, when applicable. Throws on failure. */
   migrateHome: () => { from: string; to: string } | undefined;
-  setup: (what: "kokoro" | "piper" | "narration" | "narration-onnx" | "gpu", options?: { lidSource: string }) => Promise<void>;
-  gpuStatus?: (home: string) => { ready: boolean; qualified: boolean; code: string };
+  setup: (what: "kokoro" | "piper" | "narration" | "narration-onnx" | "gpu", options?: { lidSource?: string; kokoroOnly?: boolean }) => Promise<void>;
+  gpuStatus?: (home: string) => GpuProfileStatus;
   narrationStatus?: (home: string) => Promise<NarrationReadiness>;
   /** Optional ONNX readiness; when absent the doctor prints no ONNX line at all. */
   narrationOnnxStatus?: (home: string) => Promise<NarrationReadiness>;
@@ -51,7 +51,7 @@ Setup
   setup kokoro|piper                        Download a local neural voice engine
   setup narration                           Explicit pinned local LID + isolated CPU environment (~2 GB estimate)
   setup narration-onnx --lid-source <dir>   Explicit ONNX FP32 LID (~709 MB, local source, no torch); does not activate it
-  setup gpu                                Create NEW hash-locked CUDA13 envs (12 GiB free required); no activation
+  setup gpu [--kokoro-only]                 Create NEW hash-locked CUDA13 envs (12 GiB free required); --kokoro-only skips the LID env; no activation
   doctor                                    Check the installation
   status                                    Show current settings
 
@@ -64,7 +64,7 @@ Controls (apply immediately, no restart)
   engine auto|kokoro|piper|sapi             Speech engine
   language es|en                           Narration base language (one voice per utterance)
   narration-backend [torch|onnx]           Show or select the contextual LID backend (default torch; onnx needs setup narration-onnx)
-  runtime-profile [cpu|cuda13]             Select cuda13 only after both offline qualifications (requires onnx backend)
+  runtime-profile [cpu|cuda13]             Select cuda13 once the Kokoro GPU env is qualified (LID uses GPU only with onnx + its own qualification)
   say <text>                                Speak a test sentence
   config path|show|reset                    Inspect or reset the settings file
 
@@ -122,8 +122,10 @@ async function doctor(deps: CliDeps): Promise<number> {
   }
   for (const r of results) deps.out(`${r.level.padEnd(4)} ${r.label}: ${r.detail}`);
   if (deps.gpuStatus) {
+    // cuda13 needs only Kokoro; the LID uses its GPU env only when it is qualified (and onnx is selected).
     const gpu = deps.gpuStatus(home);
-    deps.out(`${gpu.qualified ? "OK  " : "INFO"} CUDA13 profile: ${gpu.code}; dependencies ${gpu.ready ? "ready" : "unavailable"}; inference ${gpu.qualified ? "qualified" : "unqualified"}; requested ${deps.readConfig().runtimeProfile}`);
+    const role = (s: GpuRoleStatus) => `${s.code} (dependencies ${s.ready ? "ready" : "unavailable"}, inference ${s.qualified ? "qualified" : "unqualified"}`;
+    deps.out(`${gpu.kokoro.qualified ? "OK  " : "INFO"} CUDA13 profile: Kokoro ${role(gpu.kokoro)}); LID ${role(gpu.lid)}${gpu.lid.qualified ? "" : "; LID stays on CPU"}); requested ${deps.readConfig().runtimeProfile}`);
   }
   return results.some((r) => r.level === "FAIL") ? 1 : 0;
 }
@@ -219,8 +221,13 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
       const profile = args[0];
       if (!args.length) { deps.out(`Runtime profile: ${deps.readConfig().runtimeProfile}.`); return 0; }
       if (args.length !== 1 || (profile !== "cpu" && profile !== "cuda13")) return usage(deps, "Usage: open-vox runtime-profile [cpu|cuda13]");
-      if (profile === "cuda13" && (deps.readConfig().narrationBackend !== "onnx" || !deps.gpuStatus?.(appHome(deps.env)).qualified)) {
-        deps.err("CUDA13 requires the ONNX backend and successful offline qualification in BOTH GPU environments; settings were preserved.");
+      // Same shared gate as the sidebar toggle: only the Kokoro GPU qualification is required.
+      const refusal = runtimeProfileRefusal(profile, () => {
+        if (!deps.gpuStatus) throw Error("GPU status unavailable");
+        return deps.gpuStatus(appHome(deps.env)).kokoro;
+      });
+      if (refusal) {
+        deps.err(`CUDA13 refused: ${refusal}. Settings were preserved.`);
         return 1;
       }
       deps.writeConfig({ runtimeProfile: profile });
@@ -295,7 +302,12 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         await deps.setup(what, { lidSource: source });
         return 0;
       }
-      if (args.length !== 1 || (what !== "kokoro" && what !== "piper" && what !== "narration" && what !== "gpu")) return usage(deps, "Usage: open-vox setup kokoro|piper|narration|gpu");
+      const SETUP_USAGE = "Usage: open-vox setup kokoro|piper|narration|gpu [--kokoro-only]";
+      if (what === "gpu" && args.length === 2 && args[1] === "--kokoro-only") {
+        await deps.setup(what, { kokoroOnly: true });
+        return 0;
+      }
+      if (args.length !== 1 || (what !== "kokoro" && what !== "piper" && what !== "narration" && what !== "gpu")) return usage(deps, SETUP_USAGE);
       await deps.setup(what);
       return 0;
     }
@@ -373,7 +385,7 @@ export async function main(argv: string[]): Promise<number> {
         log: (line: string) => console.log(line),
       };
       if (what === "gpu") {
-        await nodeSetupGpu(setupDeps.home, setupDeps.systemPython, setupDeps.log);
+        await nodeSetupGpu(setupDeps.home, setupDeps.systemPython, setupDeps.log, { kokoroOnly: options?.kokoroOnly === true });
       } else if (what === "narration-onnx") {
         await setupNarrationOnnx({ ...setupDeps, ...nodeNarrationOnnxFs, run: nodeNarrationRun, lidSource: options?.lidSource });
       } else if (what === "narration") await setupNarration({ ...setupDeps, ...nodeNarrationFs, run: nodeNarrationRun, download: nodeNarrationDownload });

@@ -162,6 +162,24 @@ export function writeRuntimeProfile(profile: RuntimeProfile, path: string = conf
   return parseConfig(next);
 }
 
+/** The Kokoro GPU environment status (`inspectGpuRole(home, "kokoro")`) the profile gate reads. */
+export type GpuQualification = { qualified: boolean; code: string };
+
+/**
+ * Why `profile` cannot be activated now, or undefined when it can. Shared by `open-vox
+ * runtime-profile` and the sidebar toggle: CPU is always allowed; CUDA13 needs only the Kokoro GPU
+ * environment qualified, whatever the LID backend. cuda13 then uses the GPU for every component
+ * whose own environment is qualified (the LID only with the onnx backend and its own qualification).
+ * The GPU is inspected only for cuda13, and an inspection failure refuses. Callers never write
+ * config when this returns a reason.
+ */
+export function runtimeProfileRefusal(profile: RuntimeProfile, kokoroGpu: () => GpuQualification): string | undefined {
+  if (profile === "cpu") return undefined;
+  let gpu: GpuQualification;
+  try { gpu = kokoroGpu(); } catch { gpu = { qualified: false, code: "gpu-status-unavailable" }; }
+  return gpu.qualified === true ? undefined : `Kokoro GPU not qualified (${gpu.code}): see open-vox doctor`;
+}
+
 export type ConfigReader = (() => Config) & { invalidate(): void };
 
 /** Cached reader so hot paths (every host event) do not hit the disk each time. */

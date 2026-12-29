@@ -7,7 +7,7 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { For, createMemo, createSignal, onCleanup } from "solid-js"
 import { KOKORO_VOICES, readConfig, writeConfig } from "../src/config"
-import { createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, publishAttached, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
+import { createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, profileToggle, publishAttached, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
 
 const id = "open-vox"
 
@@ -38,6 +38,18 @@ function Block(props: { api: TuiPluginApi; sessionID: string }) {
   const toggleService = buttonHandlers(
     () => { void repeat.toggleEnabled(session()) },
     () => !icon().clickable || !serviceIcon(repeat.view(session())).clickable,
+  )
+  // Runtime chip below the device row: toggles the shared runtime profile through the same control
+  // bus as the other buttons (the plugin applies the CLI gate); an unavailable GPU is refused
+  // locally with the plugin's reason and nothing is sent.
+  const profile = () => profileToggle(view())
+  const toggleProfile = buttonHandlers(
+    () => {
+      void repeat.toggleProfile(session()).then((result) => {
+        if (result?.refused) props.api.ui.toast({ variant: "warning", message: result.refused })
+      }, () => {})
+    },
+    () => !profile().clickable || !profileToggle(repeat.view(session())).clickable,
   )
   const repeatTimer = setInterval(() => {
     repeat.refresh(session())
@@ -80,11 +92,9 @@ function Block(props: { api: TuiPluginApi; sessionID: string }) {
       flexDirection="row"
       alignItems="center"
       justifyContent="center"
-      paddingLeft={0}
-      paddingRight={0}
-      paddingTop={1}
-      paddingBottom={1}
-      backgroundColor={active?.() ? theme().warning : theme().backgroundElement}
+      paddingLeft={1}
+      paddingRight={1}
+      backgroundColor={disabled() ? theme().background : active?.() ? theme().warning : theme().backgroundElement}
       onMouseDown={buttonHandlers(onClick, disabled, onRelease).onMouseDown}
       onMouseUp={buttonHandlers(onClick, disabled, onRelease).onMouseUp}
     >
@@ -93,7 +103,7 @@ function Block(props: { api: TuiPluginApi; sessionID: string }) {
   )
 
   return (
-    <box flexDirection="column" gap={1}>
+    <box flexDirection="column" gap={0}>
       <box flexDirection="row" gap={1}>
         <box flexShrink={0} width={1} onMouseDown={toggleService.onMouseDown}>
           <text fg={iconColor()}>{icon().tone === "unknown" ? "\u25CB" : "\u25CF"}</text>
@@ -107,6 +117,18 @@ function Block(props: { api: TuiPluginApi; sessionID: string }) {
         </text>
       </box>
       <text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>
+      <box flexDirection="row">
+        <box
+          onMouseDown={toggleProfile.onMouseDown}
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={profile().clickable ? theme().backgroundElement : theme().background}
+        >
+          <text fg={profile().muted ? theme().textMuted : theme().text}>
+            <span style={{ fg: theme().textMuted }}>Runtime: </span><b>{profile().label}</b>
+          </text>
+        </box>
+      </box>
       <box flexDirection="row" gap={1}>
         {button(() => (paused() ? "Resume" : "Pause"), () => { void repeat.togglePause(session()) }, paused, false,
           () => !canPause(view()) || !canPause(repeat.view(session())))}

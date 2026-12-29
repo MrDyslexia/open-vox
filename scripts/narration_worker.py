@@ -46,7 +46,7 @@ def validate_request(value, owner, generation):
             or value['owner'] != owner or value['generation'] != generation
             or type(value['request']) is not str or not UUID.fullmatch(value['request'])):
         raise ValueError('invalid-request')
-    if (value['mode'] not in ('text', 'plan') or value['lang'] not in ('es', 'en-us', 'en-gb')
+    if (value['mode'] not in ('text', 'plan', 'resolved') or value['lang'] not in ('es', 'en-us', 'en-gb')
             or type(value['voice']) is not str or not re.fullmatch(r'[a-z]{2}_[a-z0-9_]{1,60}', value['voice'])
             or type(value['toneVoice']) is not str
             or (value['toneVoice'] and not re.fullmatch(r'[a-z]{2}_[a-z0-9_]{1,60}', value['toneVoice']))
@@ -147,7 +147,9 @@ def preimport_sdk(args):
     """Import libraries serially before pipe reading; never construct models or tokenizers."""
     from kokoro_say import build_detector, load_kokoro
     from runtime_device import probe_runtime
-    if args.lid_backend == 'onnx':
+    if args.lid_backend == 'none':
+        pass  # A separately resolved envelope is synthesized by the Kokoro-only worker.
+    elif args.lid_backend == 'onnx':
         try:
             from tokenizers import Tokenizer
         except ImportError:
@@ -169,8 +171,11 @@ class Models:
         build_detector, load_kokoro, probe_runtime = sdk
         progress('runtime-probe')
         candidate = probe_runtime(include_torch=args.lid_backend == 'torch' and bool(args.app_home))
-        progress('detector-build')
-        self.detector = build_detector(args.lid_backend, args.lid_dir, args.app_home, args.lid_manifest, candidate)
+        if args.lid_backend == 'none':
+            self.detector = None
+        else:
+            progress('detector-build')
+            self.detector = build_detector(args.lid_backend, args.lid_dir, args.app_home, args.lid_manifest, candidate)
         progress('kokoro-load')
         self.kokoro, self.kokoro_device = load_kokoro(args.model, args.voices, candidate)
         # Successful returned model/runtime loads, not constructor attempts or accepted requests.
@@ -211,11 +216,14 @@ class Models:
                                                speed=request['speed'], lang=request['lang'])
             sf.write(output, samples, rate, format='WAV')
             return [self.kokoro_device]
-        from narration_resolver import resolve_plan
-        from narration_synthesis import load_plan, raw_phonemizer, synthesize_envelope
-        plan = load_plan(io.StringIO(json.dumps(request['input'], ensure_ascii=False)))
-        progress('lid-resolve')
-        resolved = resolve_plan(plan, self.detector)
+        from narration_synthesis import load_plan, raw_phonemizer, synthesize_envelope, validate_envelope
+        if request['mode'] == 'resolved':
+            resolved = validate_envelope(request['input'])
+        else:
+            from narration_resolver import resolve_plan
+            plan = load_plan(io.StringIO(json.dumps(request['input'], ensure_ascii=False)))
+            progress('lid-resolve')
+            resolved = resolve_plan(plan, self.detector)
         english = request['lang'] if request['lang'] in ('en-us', 'en-gb') else 'en-us'
         progress('synthesis')
         synthesize_envelope(resolved, self.kokoro, request['voice'], request['speed'], output,
@@ -223,7 +231,7 @@ class Models:
                             tone_weight=request['toneWeight'])
         codes = ({d['code'] for d in resolved['diagnostics']} | {self.kokoro_device}
                  | set(self.detector.device_diagnostics if self.detector else []))
-        if plan['outcome'] != 'complete':
+        if resolved['structuralPlan']['outcome'] != 'complete':
             codes.add('narration-truncated')
         return sorted(codes)
 
@@ -314,12 +322,18 @@ def serve(args, source, protocol, bootstrap=None, model_factory=None):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == '--resolve-plan':
+        with os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0) as protocol:
+            os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+            with contextlib.redirect_stdout(sys.stderr):
+                return resolve_plan_cli(argv[1:], sys.stdin.buffer, protocol)
     parser = argparse.ArgumentParser()
     for name in ('model', 'voices', 'output-root', 'owner', 'generation'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--app-home')
     parser.add_argument('--lid-manifest')
-    parser.add_argument('--lid-backend', choices=('torch', 'onnx'), default='torch')
+    parser.add_argument('--lid-backend', choices=('torch', 'onnx', 'none'), default='torch')
     parser.add_argument('--lid-dir')
     args = parser.parse_args(argv)
     if not UUID.fullmatch(args.owner) or not UUID.fullmatch(args.generation):
@@ -338,6 +352,41 @@ def main(argv=None):
             except Exception:
                 return 2
     return 0
+
+
+def resolve_plan_cli(argv, source=None, protocol=None):
+    """Resolve one bounded plan in the LID runtime; stdout contains only the validated envelope."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--app-home')
+    parser.add_argument('--lid-manifest', required=True)
+    parser.add_argument('--lid-backend', choices=('torch', 'onnx'), required=True)
+    parser.add_argument('--lid-dir')
+    args = parser.parse_args(argv)
+    if args.lid_backend == 'onnx' and (not args.lid_dir or not Path(args.lid_dir).is_absolute()):
+        return 2
+    if args.lid_backend == 'torch' and args.lid_dir:
+        return 2
+    try:
+        source = source or sys.stdin.buffer
+        protocol = protocol or sys.stdout.buffer
+        from narration_synthesis import load_plan, validate_envelope
+        from narration_resolver import resolve_plan
+        raw = source.read(REQUEST_BYTES + 1)
+        if len(raw) > REQUEST_BYTES:
+            return 2
+        plan = load_plan(io.StringIO(raw.decode('utf-8', errors='strict')))
+        build_detector, _load_kokoro, probe_runtime = preimport_sdk(args)
+        candidate = probe_runtime(include_torch=args.lid_backend == 'torch' and bool(args.app_home))
+        detector = build_detector(args.lid_backend, args.lid_dir, args.app_home, args.lid_manifest, candidate)
+        resolved = validate_envelope(resolve_plan(plan, detector))
+        output = json.dumps(resolved, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+        if len(output) > REQUEST_BYTES:
+            return 2
+        protocol.write(output)
+        protocol.flush()
+        return 0
+    except Exception:
+        return 2
 
 
 if __name__ == '__main__':

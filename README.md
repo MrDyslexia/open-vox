@@ -207,8 +207,31 @@ GPU latency, numerical parity and listening quality are not promised by setup.
 Use this only after reviewing the source and approving package downloads and
 offline inference. **Setup, qualification and activation are separate steps.**
 No command below plays audio, reinstalls the plugin, migrates app data, downloads
-models or rewrites the voice pack. Existing local ONNX LID/Kokoro assets and a
-working NVIDIA CUDA13-compatible driver are prerequisites.
+models or rewrites the voice pack. Existing local Kokoro assets and a working
+NVIDIA CUDA13-compatible driver are prerequisites; the full setup also needs the
+local ONNX LID assets (`setup gpu --kokoro-only` does not).
+
+**Rule: `cuda13` uses the GPU for every component whose own environment is
+qualified.** Activating `cuda13` (`open-vox runtime-profile cuda13`) requires only
+the qualified Kokoro GPU environment (`kokoro-gpu-venv`), with either LID backend:
+
+| Backend / LID GPU env | Language detector (LID) | Kokoro |
+| --- | --- | --- |
+| `onnx`, `pn-onnx-gpu-venv` qualified | GPU (unchanged full profile) | GPU |
+| `onnx`, LID GPU env not qualified | CPU ONNX (`gpu-profile-unavailable`) | GPU direct and planned (per-turn CPU ONNX resolution) |
+| `torch`, Torch LID env ready | CPU Torch | GPU direct and planned (per-turn CPU Torch resolution) |
+| `torch`, no Torch LID env | unavailable as on CPU (dictionary fallback) | GPU (direct and planned, in `kokoro-gpu-venv`) |
+
+When Torch or CPU ONNX LID and Kokoro use different environments, planned
+narration resolves the language in a per-turn CPU process, then sends the bounded,
+validated envelope to the persistent Kokoro GPU worker. The Kokoro GPU environment
+does not need Torch or LID packages, and the LID is never dropped to put Kokoro on
+the GPU. Without a qualified Kokoro GPU environment, Kokoro stays on its CPU
+environment with a bounded `gpu-profile-unavailable` diagnostic. This is a
+change from the first CUDA13 profile, which required the `onnx` backend and BOTH
+qualifications; with both qualified and `onnx` selected, behavior is unchanged.
+Planned synthesis inside `kokoro-gpu-venv` is not exercised by `qualify_gpu.py`,
+which qualifies direct Kokoro synthesis.
 
 The sealed [wheel lock](resources/runtime-cuda13-windows.json) selects 38 wheels
 for planned narration and 23 for direct Kokoro. Public PyPI metadata totals
@@ -243,12 +266,30 @@ if ($LASTEXITCODE -ne 0) { throw "Planned GPU qualification failed; remain on CP
 if ($LASTEXITCODE -ne 0) { throw "Direct GPU qualification failed; remain on CPU" }
 bun .\src\cli.ts doctor
 
-# Activation is explicit and requires the existing ONNX backend plus BOTH reports.
-$settings = bun .\src\cli.ts config show | ConvertFrom-Json
-if ($settings.narrationBackend -ne "onnx") { throw "ONNX backend must be selected separately; no settings changed" }
+# Activation is explicit and requires the qualified Kokoro GPU environment (either backend).
 bun .\src\cli.ts runtime-profile cuda13
 if ($LASTEXITCODE -ne 0) { throw "Activation rejected; settings preserved" }
 ```
+
+**Kokoro only** (for example without the ONNX LID source assets): the same
+prerequisite checks, then provision and qualify just `kokoro-gpu-venv`:
+
+```powershell
+if (Test-Path -LiteralPath (Join-Path $voxHome "kokoro-gpu-venv")) { throw "GPU destination exists; preserve and inspect it" }
+bun .\src\cli.ts setup gpu --kokoro-only
+if ($LASTEXITCODE -ne 0) { throw "Provisioning failed; do not qualify or activate" }
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+& "$voxHome\kokoro-gpu-venv\Scripts\python.exe" -I -B .\tools\qualify_gpu.py --home $voxHome --out "$scratch\open-vox-cuda13-kokoro-$stamp"
+if ($LASTEXITCODE -ne 0) { throw "Kokoro GPU qualification failed; remain on CPU" }
+bun .\src\cli.ts doctor   # CUDA13 profile: Kokoro qualified-cuda13 ...; LID ... LID stays on CPU
+bun .\src\cli.ts runtime-profile cuda13
+```
+
+`--kokoro-only` skips `pn-onnx-gpu-venv` and the ONNX LID asset check, installs
+only the 23 common wheels (~1.31 GB) with the same hashes and isolation, and keeps
+the same 12 GiB free-space floor and existing-destination refusal (an existing
+`pn-onnx-gpu-venv` is left untouched). A later full `setup gpu` refuses because
+`kokoro-gpu-venv` already exists.
 
 `setup gpu` creates only `pn-onnx-gpu-venv` and `kokoro-gpu-venv` under app home.
 Downloads use anonymous HTTPS PyPI/file hosts, isolated pip, explicit hash-checked
@@ -277,9 +318,9 @@ or failure; the calling shell's TEMP/TMP is never changed. A failed dependency
 preflight may therefore leave a new empty output directory for inspection.
 
 Doctor separates dependency readiness from inference qualification and requested
-profile. Both planned/direct GPU environments must be coherent and qualified;
-otherwise dispatch retains existing CPU paths with a bounded diagnostic. Torch
-does not acquire a GPU installation. Managed native DLL files are checked against
+profile, for Kokoro and the LID separately. Each GPU environment is used only when
+it is coherent and qualified; otherwise dispatch retains that component's existing
+CPU path with a bounded diagnostic. Torch does not acquire a GPU installation. Managed native DLL files are checked against
 distribution records before `preload_dlls(directory="")` and provider enumeration;
 DLL directory handles remain alive without changing global PATH. Loaded NVIDIA
 DLL provenance is checked, not described as hermetic Windows loader isolation.
@@ -288,8 +329,10 @@ rechecks distribution/native hashes and interpreter identity before loading.
 These local records are not signatures against a hostile local administrator.
 
 Activation changes only the raw `runtimeProfile` JSON field, preserving other
-settings, including unknown keys. Roll back explicitly with
-`bun .\src\cli.ts runtime-profile cpu`; keep all environments/assets for inspection.
+settings, including unknown keys. The sidebar **Runtime** chip (see
+[Sidebar block](#sidebar-block)) switches through the same gate and writer. Roll back
+explicitly with `bun .\src\cli.ts runtime-profile cpu` or the chip; keep all
+environments/assets for inspection.
 Mock tests do not certify real GPU compatibility, performance or audio quality.
 
 Doctor hashes local files and probes pinned imports/versions without loading model
@@ -393,7 +436,7 @@ An old `paused` entry in `config.json` is ignored and dropped on the next write.
 ## Sidebar block
 
 `open-vox install` adds a small **open-vox** block to the OpenCode sidebar with
-an instance-local service icon and four buttons across two rows:
+an instance-local service icon, a runtime chip and four buttons in one row:
 
 - **Service On/Off**: the title icon shows confirmed On (green), Off (red), or
   unconfirmed (neutral and not clickable). Off cancels this instance's work,
@@ -438,6 +481,18 @@ an instance-local service icon and four buttons across two rows:
   It starts at 1x per instance, survives Off/On and is never written to shared config.
   The label confirms stored preference, not audible application: missing host
   acknowledgment or SoundPlayer fallback can leave playback at its original rate.
+- **Runtime: CPU / GPU** (chip below the `LID: … · Kokoro: …` row): shows the
+  confirmed shared `runtimeProfile` (**CPU** = `cpu`, **GPU** = `cuda13`; **CPU/GPU**
+  while unconfirmed) and clicking it requests the other profile through the same
+  control channel as the other buttons. The plugin applies exactly the
+  `open-vox runtime-profile` gate: switching to CPU is always allowed; GPU requires
+  only a qualified Kokoro GPU environment (see
+  [Optional managed CUDA13 profile](#optional-managed-cuda13-profile-windows-cpython-313-amd64)).
+  When GPU is not available the chip is muted and a click sends nothing and shows a
+  warning toast with the reason (`Kokoro GPU not qualified (<code>): see open-vox doctor`).
+  An accepted change writes only `runtimeProfile` (like the CLI), is shared by every
+  OpenCode instance and the CLI, and applies from the next narration. The label
+  changes only after the plugin confirms the new value; it is available while paused or Off.
 
 Each server plugin instance retains at most one latest manual response and one last
 audio artifact, bound to its session and message. Switching sessions invalidates

@@ -72,6 +72,52 @@ sys.modules['pip._internal.cli.main'].main=fake_main
     expect(h.writes).toHaveLength(0); // The interpreter probe publishes its own identity-bound readiness.
     expect(h.calls.flat().some(s => s.includes("config.json") || s.includes("setupKokoro"))).toBe(false);
   });
+  test("full setup validates assets for both roles (V1 plan unchanged)", async () => {
+    const h = fixture(), roles: unknown[] = [], logs: string[] = [];
+    h.deps.validateAssets = ((r: readonly string[]) => { roles.push([...r]); }) as never;
+    h.deps.log = line => { logs.push(line); };
+    await setupGpu(h.deps);
+    expect(roles).toEqual([["lid", "kokoro"]]);
+    expect(logs).toEqual([
+      "Creating two isolated CUDA13 environments (~2.64 GB wheel transfer); no model downloads or activation.",
+      "GPU dependencies ready, not inference-qualified or active. Run offline qualification in BOTH new environments."]);
+  });
+  test("--kokoro-only plans exactly the Kokoro env: common wheels only, LID env untouched", async () => {
+    const h = fixture(), roles: unknown[] = [], logs: string[] = [], checked: string[] = [];
+    const lidVenv = "C:\\managed\\open-vox\\pn-onnx-gpu-venv", kokoroVenv = "C:\\managed\\open-vox\\kokoro-gpu-venv";
+    // An existing LID destination is irrelevant to a Kokoro-only plan and is never touched.
+    h.deps.exists = path => { checked.push(path); return path === lidVenv; };
+    h.deps.validateAssets = ((r: readonly string[]) => { roles.push([...r]); }) as never;
+    h.deps.log = line => { logs.push(line); };
+    await setupGpu({ ...h.deps, kokoroOnly: true });
+    expect(roles).toEqual([["kokoro"]]);
+    expect(checked).toEqual([kokoroVenv]);
+    expect(h.reserved).toEqual([kokoroVenv]);
+    expect(h.calls.flat().some(s => s.includes("pn-onnx-gpu-venv"))).toBe(false);
+    const installs = h.calls.filter(c => c.includes("install"));
+    expect(installs).toHaveLength(1);
+    const common = GPU_LOCK.wheels.filter(w => w.role === "common").map(w => `${w.url}#sha256=${w.sha256}`);
+    expect(installs[0]!.filter(s => s.includes("#sha256="))).toEqual(common);
+    for (const flag of ["--isolated", "--no-deps", "--require-hashes", "--only-binary=:all:", "--no-cache-dir"]) expect(installs[0]).toContain(flag);
+    expect(h.calls.map(c => c.slice(0, 1)[0])).toEqual(["C:\\Python313\\python.exe", "C:\\Python313\\python.exe",
+      `${kokoroVenv}\\Scripts\\python.exe`, `${kokoroVenv}\\Scripts\\python.exe`, `${kokoroVenv}\\Scripts\\python.exe`]);
+    expect(h.calls.filter(c => c.includes("--role")).map(c => c[c.indexOf("--role") + 1])).toEqual(["kokoro", "kokoro"]);
+    expect(logs).toEqual([
+      "Creating one isolated CUDA13 environment for Kokoro (~1.31 GB wheel transfer); the language detector GPU environment (pn-onnx-gpu-venv) is skipped. No model downloads or activation.",
+      "Kokoro GPU dependencies ready, not inference-qualified or active. Run offline qualification in kokoro-gpu-venv."]);
+  });
+  test("--kokoro-only keeps the existing-destination, disk, path and asset guards", async () => {
+    for (const change of [
+      (h: ReturnType<typeof fixture>) => { h.deps.exists = path => path.endsWith("kokoro-gpu-venv"); },
+      (h: ReturnType<typeof fixture>) => { h.deps.freeBytes = () => 12 * 1024 ** 3 - 1; },
+      (h: ReturnType<typeof fixture>) => { h.deps.assertPath = () => { throw Error("unsafe"); }; },
+      (h: ReturnType<typeof fixture>) => { h.deps.validateAssets = () => { throw Error("corrupt"); }; },
+    ]) {
+      const h = fixture(); change(h);
+      await expect(setupGpu({ ...h.deps, kokoroOnly: true })).rejects.toThrow();
+      expect(h.calls).toHaveLength(0); expect(h.reserved).toHaveLength(0);
+    }
+  });
   test("existing destinations, redirected paths, low disk and bad assets stop before external work", async () => {
     for (const change of [
       (h: ReturnType<typeof fixture>) => { h.deps.exists = () => true; },
