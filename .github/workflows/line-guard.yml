@@ -1,0 +1,26 @@
+name: line-guard
+
+# main is the OpenCode V1 line and opencode-v2 is the OpenCode V2 line.
+# They never merge into each other; work branches target the line they
+# were cut from (feat/v1-* -> main, feat/v2-* -> opencode-v2).
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  line-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject pull requests that cross the V1 and V2 lines
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          case "$BASE:$HEAD" in
+            main:opencode-v2|opencode-v2:main|main:feat/v2-*|main:fix/v2-*|opencode-v2:feat/v1-*|opencode-v2:fix/v1-*)
+              echo "::error::PR $HEAD -> $BASE crosses the OpenCode V1 (main) and V2 (opencode-v2) lines. Target the line the branch was cut from."
+              exit 1 ;;
+          esac
+          echo "OK: $HEAD -> $BASE stays on one line"
