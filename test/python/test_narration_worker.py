@@ -18,6 +18,7 @@ import narration_worker as worker
 
 OWNER, GENERATION = str(uuid4()), str(uuid4())
 SCRATCH = Path(tempfile.gettempdir()) / 'opencode'
+SCRATCH.mkdir(parents=True, exist_ok=True)
 
 
 def request(root, **changes):
