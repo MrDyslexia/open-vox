@@ -1,4 +1,3 @@
-// @ts-nocheck
 /** @jsxImportSource @opentui/solid */
 // OpenCode TUI plugin: confirmed instance controls in the sidebar.
 // `open-vox install` copies this file into the OpenCode config directory and rewrites
@@ -7,7 +6,7 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { For, createMemo, createSignal, onCleanup } from "solid-js"
 import { KOKORO_VOICES, readConfig, writeConfig } from "../src/config"
-import { createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, profileToggle, publishAttached, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
+import { createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, profileToggle, publishAttached, sameView, serviceIcon, speedLabel, type SidebarView } from "../src/repeat-ui"
 
 const id = "open-vox"
 
@@ -26,7 +25,7 @@ function Block(props: { api: TuiPluginApi; sessionID: string }) {
     return route.name === "session" && route.params?.sessionID === props.sessionID ? props.sessionID : ""
   }
   // Pause, service and playback preference remain neutral until confirmed by this instance.
-  const [view, setView] = createSignal({ paused: undefined, enabled: undefined, canControl: false, canRepeat: false, canSpeak: false, playbackSpeed: undefined }, { equals: sameView })
+  const [view, setView] = createSignal<SidebarView>({ paused: undefined, enabled: undefined, canControl: false, canRepeat: false, canSpeak: false, playbackSpeed: undefined }, { equals: sameView })
   const repeat = createRepeatUi({
     subscribe: (receive) => props.api.event.on("tui.command.execute", (event) => receive(event.properties.command)),
     publish: (command) => publishAttached(props.api.client, props.api.state.path.directory, command),
