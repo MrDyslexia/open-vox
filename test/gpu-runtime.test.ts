@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { win32 } from "node:path";
-import { digest, gpuAssetPaths, gpuPackages, gpuPaths, GPU_LOCK_SHA256, inspectGpuProfile, selectGpuPython, type GpuReadDeps } from "../src/gpu-runtime";
+import { digest, gpuAssetPaths, gpuPackages, gpuPaths, GPU_LOCK_SHA256, inspectGpuProfile, inspectGpuRole, selectGpuPython, type GpuReadDeps } from "../src/gpu-runtime";
 import { ONNX_MANIFEST } from "../src/narration-onnx-assets";
 import { resolveNarrationRuntime } from "../src/narration-runtime";
 
@@ -38,23 +38,47 @@ function fixture() {
   return { home, files, stamps, deps };
 }
 
+/** Only `setup gpu --kokoro-only` + Kokoro qualification: no LID GPU env at all. */
+function kokoroOnly() {
+  const h = fixture(), lid = gpuPaths(h.home, "lid").venv;
+  for (const path of [...h.files.keys()]) if (path === lid || path.startsWith(lid + "\\")) h.files.delete(path);
+  for (const path of [...h.stamps.keys()]) if (path.startsWith(lid + "\\")) h.stamps.delete(path);
+  // No ONNX LID source assets either (they are not part of the Kokoro role).
+  for (const [name, path] of Object.entries(gpuAssetPaths(h.home, "lid"))) if (name !== "kokoro" && name !== "voices") h.stamps.delete(path);
+  return h;
+}
+
 describe("coherent GPU profiles", () => {
   test("default CPU does not read GPU state; qualified profile selects both new interpreters", () => {
     const h = fixture();
     expect(selectGpuPython(h.home, "lid", undefined, { ...h.deps, read: () => { throw Error("must not read"); } })).toBeUndefined();
-    expect(inspectGpuProfile(h.home, h.deps)).toEqual({ ready: true, qualified: true, code: "qualified-cuda13" });
+    const both = { ready: true, qualified: true, code: "qualified-cuda13" };
+    expect(inspectGpuProfile(h.home, h.deps)).toEqual({ ...both, lid: both, kokoro: both });
     for (const role of ["lid", "kokoro"] as const) expect(selectGpuPython(h.home, role, "cuda13", h.deps)).toBe(gpuPaths(h.home, role).python);
     const tuple = resolveNarrationRuntime({ root: h.home, backend: "onnx", profile: "cuda13", gpuDeps: h.deps, fallbackPython: "cpu", exists: () => false });
     expect(tuple.backend).toBe("onnx"); expect(tuple.python).toBe(gpuPaths(h.home, "lid").python);
     expect(tuple.lidDirectory).toContain("a322d9809cd3");
   });
-  test("dependencies-ready is not qualification; missing either env blocks BOTH", () => {
+  test("dependencies-ready is not qualification; each role is selected only by its own qualification", () => {
     for (const role of ["lid", "kokoro"] as const) {
       const h = fixture(); h.files.delete(gpuPaths(h.home, role).qualification);
-      expect(inspectGpuProfile(h.home, h.deps)).toEqual({ ready: true, qualified: false, code: "gpu-profile-unqualified" });
-      expect(selectGpuPython(h.home, "lid", "cuda13", h.deps)).toBeUndefined();
-      expect(selectGpuPython(h.home, "kokoro", "cuda13", h.deps)).toBeUndefined();
+      const other = role === "lid" ? "kokoro" : "lid";
+      // The aggregate (both environments) keeps its V1 meaning.
+      expect(inspectGpuProfile(h.home, h.deps)).toMatchObject({ ready: true, qualified: false, code: "gpu-profile-unqualified",
+        [role]: { ready: true, qualified: false, code: "gpu-profile-unqualified" }, [other]: { ready: true, qualified: true, code: "qualified-cuda13" } });
+      expect(selectGpuPython(h.home, role, "cuda13", h.deps)).toBeUndefined();
+      expect(selectGpuPython(h.home, other, "cuda13", h.deps)).toBe(gpuPaths(h.home, other).python);
     }
+  });
+  test("Kokoro-only provisioning: Kokoro qualified, LID absent, aggregate unavailable", () => {
+    const h = kokoroOnly();
+    const unavailable = { ready: false, qualified: false, code: "gpu-dependencies-unavailable" };
+    expect(inspectGpuRole(h.home, "kokoro", h.deps)).toEqual({ ready: true, qualified: true, code: "qualified-cuda13" });
+    expect(inspectGpuRole(h.home, "lid", h.deps)).toEqual(unavailable);
+    expect(inspectGpuProfile(h.home, h.deps)).toEqual({ ...unavailable, lid: unavailable, kokoro: { ready: true, qualified: true, code: "qualified-cuda13" } });
+    expect(selectGpuPython(h.home, "kokoro", "cuda13", h.deps)).toBe(gpuPaths(h.home, "kokoro").python);
+    expect(selectGpuPython(h.home, "lid", "cuda13", h.deps)).toBeUndefined();
+    expect(selectGpuPython(h.home, "kokoro", "cpu", h.deps)).toBeUndefined();
   });
   test("mixed pins, foreign identity, malformed records and redirected paths fail closed", () => {
     for (const change of [
