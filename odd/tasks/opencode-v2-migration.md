@@ -22,7 +22,7 @@ Make open-vox a V2-only plugin on `main` for OpenCode 2.6.7, continuing the unva
 - T5 — S6: type-checked TUI with location fallback/filter and `ResolvedTheme` check — inline — commit: 66b0d66 — DONE (L11)
 - T6 — S7: packaging and install via `opencode.json` plugins — inline — commit: 9aa36bb — DONE (L12)
 - T7 — S8: live isolated validation — inline (user observes audio) — commit: n/a
-- T8 — S2, S7: update README and ODD docs to V2-only — inline — commit: pending — DONE (L16)
+- T8 — S2, S7: update README and ODD docs to V2-only — inline — commit: ec1f17e — DONE (L16)
 
 ## Log
 
