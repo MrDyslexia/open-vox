@@ -6,7 +6,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createSignal, onCleanup } from "solid-js"
 import { KOKORO_VOICES, readConfig, writeConfig } from "../src/config"
-import { type SidebarView, createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
+import { type SidebarView, createRepeatUi, buttonHandlers, canPause, canSetSpeed, deviceLabel, profileToggle, sameView, serviceIcon, speedLabel } from "../src/repeat-ui"
 import { OPEN_VOX_RPC } from "../src/rpc"
 import { acceptCommandEvent, resolveLocation, sidebarPalette } from "./rpc-scope"
 
@@ -48,6 +48,17 @@ function Block(props: { ctx: Plugin.Context; sessionID: string }) {
   const toggleService = buttonHandlers(
     () => { void repeat.toggleEnabled(session()) },
     () => !icon().clickable || !serviceIcon(repeat.view(session())).clickable,
+  )
+  // CPU/GPU segment of the device row: toggles the shared runtime profile through the server,
+  // which applies the CLI gate; an unavailable GPU is refused locally with the server's reason.
+  const profile = () => profileToggle(view())
+  const toggleProfile = buttonHandlers(
+    () => {
+      void repeat.toggleProfile(session()).then((result) => {
+        if (result?.refused) props.ctx.ui.toast.show({ variant: "warning", message: result.refused })
+      }, () => {})
+    },
+    () => !profile().clickable || !profileToggle(repeat.view(session())).clickable,
   )
   const repeatTimer = setInterval(() => {
     repeat.refresh(session())
@@ -112,7 +123,12 @@ function Block(props: { ctx: Plugin.Context; sessionID: string }) {
           </span>
         </text>
       </box>
-      <text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>
+      <box flexDirection="row">
+        <text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>
+        <box flexShrink={0} paddingLeft={1} onMouseDown={toggleProfile.onMouseDown}>
+          <text fg={profile().muted ? theme().textMuted : theme().text}><b>{profile().label}</b></text>
+        </box>
+      </box>
       <box flexDirection="row" gap={1}>
         {button(() => (paused() ? "Resume" : "Pause"), () => { void repeat.togglePause(session()) }, paused, false,
           () => !canPause(view()) || !canPause(repeat.view(session())))}

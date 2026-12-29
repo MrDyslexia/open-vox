@@ -63,3 +63,12 @@ test("TUI is type-checked and wired through the location scope", () => {
   expect(tsconfig.include).toContain("tui/**/*.tsx");
   expect(tsconfig.compilerOptions.jsxImportSource).toBe("@opentui/solid");
 });
+
+test("device row carries a clickable CPU/GPU control that toasts the refusal reason", () => {
+  const source = tuiSource();
+  expect(source).toContain("profileToggle(view())");
+  expect(source).toContain("repeat.toggleProfile(session())");
+  expect(source).toContain('props.ctx.ui.toast.show({ variant: "warning", message: result.refused })');
+  expect(source).toContain("deviceLabel(view())");
+  expect(source).toContain("onMouseDown={toggleProfile.onMouseDown}");
+});

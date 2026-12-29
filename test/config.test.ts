@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  DEFAULT_CONFIG, KOKORO_VOICES, appHome, createConfigReader, kokoroLanguageCode, parseConfig, readConfig, writeConfig, writeRuntimeProfile,
+  DEFAULT_CONFIG, KOKORO_VOICES, appHome, createConfigReader, kokoroLanguageCode, parseConfig, readConfig, runtimeProfileRefusal, writeConfig, writeRuntimeProfile,
   type ConfigFs,
 } from "../src/config";
 
@@ -188,5 +188,27 @@ describe("appHome", () => {
     expect(appHome({ OPEN_VOX_HOME: "D:\\x", AGENTVOZ_HOME: "D:\\old", LOCALAPPDATA: "C:\\L" })).toBe("D:\\x");
     expect(appHome({ AGENTVOZ_HOME: "D:\\old", LOCALAPPDATA: "C:\\L" })).toBe("D:\\old");
     expect(appHome({ LOCALAPPDATA: "C:\\L" })).toBe("C:\\L\\open-vox");
+  });
+});
+
+describe("runtime profile gate", () => {
+  test("cpu is always allowed and never inspects the GPU", () => {
+    let calls = 0;
+    expect(runtimeProfileRefusal("cpu", DEFAULT_CONFIG, () => { calls++; return { qualified: false, code: "x" }; })).toBeUndefined();
+    expect(calls).toBe(0);
+  });
+  test("cuda13 requires the ONNX backend before GPU inspection", () => {
+    let calls = 0;
+    expect(runtimeProfileRefusal("cuda13", DEFAULT_CONFIG, () => { calls++; return { qualified: true, code: "qualified-cuda13" }; }))
+      .toBe("GPU needs the ONNX backend: run open-vox narration-backend onnx");
+    expect(calls).toBe(0);
+  });
+  test("cuda13 requires qualification of both GPU environments", () => {
+    const onnx = { ...DEFAULT_CONFIG, narrationBackend: "onnx" as const };
+    expect(runtimeProfileRefusal("cuda13", onnx, () => ({ qualified: false, code: "gpu-dependencies-unavailable" })))
+      .toBe("GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor");
+    expect(runtimeProfileRefusal("cuda13", onnx, () => { throw new Error("boom"); }))
+      .toBe("GPU not qualified (gpu-status-unavailable): see open-vox doctor");
+    expect(runtimeProfileRefusal("cuda13", onnx, () => ({ qualified: true, code: "qualified-cuda13" }))).toBeUndefined();
   });
 });

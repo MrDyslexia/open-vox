@@ -162,6 +162,23 @@ export function writeRuntimeProfile(profile: RuntimeProfile, path: string = conf
   return parseConfig(next);
 }
 
+/** The `inspectGpuProfile` result subset the profile gate reads. */
+export type GpuQualification = { qualified: boolean; code: string };
+
+/**
+ * Why `profile` cannot be activated now, or undefined when it can. Same rule as
+ * `open-vox runtime-profile cuda13`: CPU is always allowed; CUDA13 needs the ONNX backend and
+ * both GPU environments qualified. The GPU is inspected only when the backend allows it, and an
+ * inspection failure refuses. Callers never write config when this returns a reason.
+ */
+export function runtimeProfileRefusal(profile: RuntimeProfile, config: Config, gpuStatus: () => GpuQualification): string | undefined {
+  if (profile === "cpu") return undefined;
+  if (config.narrationBackend !== "onnx") return "GPU needs the ONNX backend: run open-vox narration-backend onnx";
+  let gpu: GpuQualification;
+  try { gpu = gpuStatus(); } catch { gpu = { qualified: false, code: "gpu-status-unavailable" }; }
+  return gpu.qualified === true ? undefined : `GPU not qualified (${gpu.code}): see open-vox doctor`;
+}
+
 export type ConfigReader = (() => Config) & { invalidate(): void };
 
 /** Cached reader so hot paths (every host event) do not hit the disk each time. */

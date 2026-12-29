@@ -397,3 +397,46 @@ test("synchronous and asynchronous rate handler failures are contained and remai
   expect(attempts).toBe(2);
   c.dispose();
 });
+
+test("runtime profile actions and status fields round-trip; malformed values do not decode", async () => {
+  for (const action of ["profile:cpu", "profile:cuda13"])
+    expect(decodeCommand(controlCommand(action))).toMatchObject({ kind: "control", action });
+  for (const action of ["profile:gpu", "profile:CUDA13", "profile:", "cuda13", "cpu"])
+    expect(decodeCommand(controlCommand(action))).toBeUndefined();
+  expect(rateControl.profileAction("cuda13")).toBe("profile:cuda13");
+  expect(rateControl.profileOfAction("profile:cpu")).toBe("cpu");
+  expect(rateControl.profileOfAction("pause")).toBeUndefined();
+  const replies: string[] = [];
+  let runtime: unknown = { runtimeProfile: "cpu", gpuAvailable: false, gpuReason: "GPU needs the ONNX backend" };
+  const c = createRepeatControl({ instance: "i", now: () => 1000, status: () => undefined, isPaused: () => false,
+    runtime: () => runtime as never, repeat: async () => {}, publish: async command => { replies.push(command); } });
+  const hello = () => c.handle(encodeCommand({ kind: "hello", sessionID: "s", challenge: "c", expires: 2000 }));
+  await hello();
+  const status = decodeCommand(replies.at(-1))!;
+  expect(status).toMatchObject({ kind: "status", runtimeProfile: "cpu", gpuAvailable: false, gpuReason: "GPU needs the ONNX backend" });
+  runtime = { runtimeProfile: "cuda13", gpuAvailable: true }; await hello();
+  expect(decodeCommand(replies.at(-1))).toMatchObject({ runtimeProfile: "cuda13", gpuAvailable: true });
+  expect(decodeCommand(replies.at(-1))!.gpuReason).toBeUndefined();
+  // An invalid host reader never publishes an undecodable status.
+  runtime = { runtimeProfile: "gpu", gpuAvailable: "yes", gpuReason: 1 }; await hello();
+  const sanitized = decodeCommand(replies.at(-1))!;
+  expect(sanitized.kind).toBe("status");
+  expect([sanitized.runtimeProfile, sanitized.gpuAvailable, sanitized.gpuReason]).toEqual([undefined, undefined, undefined]);
+  for (const extra of [{ runtimeProfile: "gpu" }, { runtimeProfile: "CPU" }, { gpuAvailable: "yes" }, { gpuReason: 1 },
+    { gpuReason: "" }, { gpuReason: "x".repeat(201) }])
+    expect(decodeCommand(encodeCommand({ ...status, ...extra } as any))).toBeUndefined();
+  // Older statuses without the fields still decode.
+  const { runtimeProfile: _p, gpuAvailable: _a, gpuReason: _r, ...older } = status;
+  expect(decodeCommand(encodeCommand(older))).toMatchObject({ kind: "status", paused: false });
+  c.dispose();
+});
+
+test("profile control actions reach the host control hook", async () => {
+  const seen: string[] = [];
+  const c = createRepeatControl({ instance: "instance-a", now: () => 1000, status: () => undefined, isPaused: () => false,
+    control: a => { seen.push(a); }, repeat: async () => {}, publish: async () => {} });
+  await c.handle(controlCommand("profile:cuda13", { requestID: "p1" }));
+  await c.handle(controlCommand("profile:cpu", { requestID: "p2" }));
+  expect(seen).toEqual(["profile:cuda13", "profile:cpu"]);
+  c.dispose();
+});

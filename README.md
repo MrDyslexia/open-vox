@@ -136,6 +136,10 @@ Pause never confirms cancelled synthesis; a genuinely frozen cached playback
 does not create a new outcome. Repeat preserves confirmation without rerunning
 models. Unconfirmed, conflicting or expired sidebar connections show Pending.
 
+The **CPU**/**GPU** segment at the end of that row is the runtime-profile toggle
+(see [Sidebar block](#sidebar-block)); the LID/Kokoro labels keep reporting the
+last confirmed narration job, not the requested profile.
+
 ### Experimental Kokoro tone blend
 
 Tone is **off by default** for both languages (`toneVoice` is empty and `toneWeight`
@@ -504,6 +508,20 @@ an instance-local service icon and four buttons across two rows:
   It starts at 1x per instance, survives Off/On and is never written to shared config.
   The label confirms stored preference, not audible application: missing host
   acknowledgment or SoundPlayer fallback can leave playback at its original rate.
+- **CPU / GPU** (end of the `LID: … · Kokoro: …` row): shows the confirmed shared
+  `runtimeProfile` (**CPU** = `cpu`, **GPU** = `cuda13`; **CPU/GPU** while unconfirmed)
+  and clicking it requests the other profile through the same plugin RPC. The server
+  applies exactly the `open-vox runtime-profile` gate: switching to CPU is always
+  allowed; GPU requires `narrationBackend` `onnx` and successful offline qualification
+  of BOTH GPU environments (`open-vox setup gpu` plus qualification, see
+  [Optional managed CUDA13 profile](#optional-managed-cuda13-profile-windows-cpython-313-amd64)). When GPU is not available the segment is muted and a click
+  sends nothing and shows a toast with the reason (for example
+  `GPU needs the ONNX backend: run open-vox narration-backend onnx` or
+  `GPU not qualified (<code>): see open-vox doctor`); a request the server refuses never
+  writes `config.json`. An accepted change writes only `runtimeProfile` (like the
+  CLI), is shared by every OpenCode instance and the CLI, and applies from the next
+  narration (the Kokoro worker restarts on a profile change). The label changes only
+  after the plugin confirms the new value; it is available while paused or Off.
 
 Each server plugin instance retains at most one latest manual response and one last
 audio artifact, bound to its session and message. Switching sessions invalidates

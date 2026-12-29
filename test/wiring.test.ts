@@ -1267,6 +1267,58 @@ describe("plugin entry point", () => {
     });
   });
 
+  test("runtime profile control: status reports the CLI gate, refused cuda13 writes nothing, cpu is always accepted", async () => {
+    const control = (instance: string, requestID: string, action: string) =>
+      ({ kind: "control", instance, sessionID: "ses_a", requestID, action, expires: Date.now() + 1500 });
+    const onnx = JSON.stringify({ narrationBackend: "onnx", runtimeProfile: "cpu", extra: "keep" });
+    await withPluginEnv(onnx, async (home) => {
+      const p = await boot();
+      const first = await p.status();
+      expect(first).toMatchObject({ runtimeProfile: "cpu", gpuAvailable: false,
+        gpuReason: "GPU not qualified (gpu-dependencies-unavailable): see open-vox doctor" });
+      await p.send(control(first.instance!, "g1", "profile:cuda13"));
+      expect(readFileSync(join(home, "config.json"), "utf8")).toBe(onnx);
+      expect(await p.status()).toMatchObject({ runtimeProfile: "cpu", gpuAvailable: false });
+      await p.hooks.dispose();
+    });
+    const gpu = JSON.stringify({ narrationBackend: "torch", runtimeProfile: "cuda13", extra: 1 });
+    await withPluginEnv(gpu, async (home) => {
+      const p = await boot();
+      const first = await p.status();
+      expect(first).toMatchObject({ runtimeProfile: "cuda13", gpuAvailable: false,
+        gpuReason: "GPU needs the ONNX backend: run open-vox narration-backend onnx" });
+      await p.send(control(first.instance!, "c1", "profile:cpu"));
+      // Only runtimeProfile changes; unknown keys survive (same writer as the CLI).
+      expect(JSON.parse(readFileSync(join(home, "config.json"), "utf8"))).toEqual({ narrationBackend: "torch", runtimeProfile: "cpu", extra: 1 });
+      expect(await p.status()).toMatchObject({ runtimeProfile: "cpu" });
+      await p.hooks.dispose();
+    });
+  });
+
+  test("runtime profile control accepts qualified cuda13, skips no-op writes and reports write failures", () => {
+    let config = { ...DEFAULT_CONFIG, narrationBackend: "onnx" as const };
+    let qualified = false, invalidations = 0;
+    const writes: string[] = [];
+    const unqualified = "GPU not qualified (gpu-profile-unqualified): see open-vox doctor";
+    const r = plugin.createRuntimeProfileControl({ config: () => config, invalidate: () => { invalidations++; }, now: () => 0,
+      gpuStatus: () => ({ qualified, code: qualified ? "qualified-cuda13" : "gpu-profile-unqualified" }),
+      write: profile => { writes.push(profile); config = { ...config, runtimeProfile: profile }; } });
+    expect(r.status()).toEqual({ runtimeProfile: "cpu", gpuAvailable: false, gpuReason: unqualified });
+    expect(r.set("cuda13")).toBe(unqualified);
+    expect(writes).toEqual([]);
+    qualified = true;
+    // A click re-inspects the GPU; it never trusts the cached status.
+    expect(r.set("cuda13")).toBeUndefined();
+    expect(writes).toEqual(["cuda13"]); expect(invalidations).toBe(1);
+    expect(r.status()).toEqual({ runtimeProfile: "cuda13", gpuAvailable: true });
+    expect(r.set("cuda13")).toBeUndefined(); expect(writes).toEqual(["cuda13"]);
+    qualified = false;
+    expect(r.set("cpu")).toBeUndefined(); expect(writes).toEqual(["cuda13", "cpu"]);
+    const failing = plugin.createRuntimeProfileControl({ config: () => ({ ...DEFAULT_CONFIG, runtimeProfile: "cuda13" }),
+      gpuStatus: () => ({ qualified: true, code: "qualified-cuda13" }), write: () => { throw new Error("disk"); } });
+    expect(failing.set("cpu")).toBe("config.json could not be updated");
+  });
+
   test("two plugin instances stay isolated even when they receive the same control event", async () => {
     await withPluginEnv(undefined, async () => {
       const a = await boot(), b = await boot();

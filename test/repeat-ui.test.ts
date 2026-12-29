@@ -590,3 +590,42 @@ test("rate button shares one row with the other three buttons, confirmed fresh g
   expect(source).toMatch(/button\(\(\) => "Voice", chooseVoice, undefined, true\)/);
   expect(source).toContain("repeat.togglePause("); expect(source).toContain("repeat.toggleEnabled(");
 });
+
+test("runtime profile toggle: confirmed state, explicit target, unavailable GPU refuses locally with its reason", async () => {
+  const h = renewalHarness();
+  expect(await h.ui.toggleProfile("s")).toBeUndefined();
+  expect(repeatUi.profileToggle(h.ui.view("s"))).toEqual({ label: "CPU/GPU", muted: true, clickable: false });
+  await h.accept();
+  h.time(2750); h.ui.refresh("s"); await Promise.resolve();
+  h.reply(undefined, { runtimeProfile: "cpu", gpuAvailable: false, gpuReason: "GPU needs the ONNX backend" });
+  expect(h.ui.view("s")).toMatchObject({ runtimeProfile: "cpu", gpuAvailable: false, gpuReason: "GPU needs the ONNX backend" });
+  expect(sameView(h.ui.view("s"), { ...h.ui.view("s"), runtimeProfile: "cuda13" })).toBe(false);
+  expect(sameView(h.ui.view("s"), { ...h.ui.view("s"), gpuAvailable: true })).toBe(false);
+  expect(repeatUi.profileToggle(h.ui.view("s"))).toEqual({ label: "CPU", muted: true, clickable: true });
+  expect(await h.ui.toggleProfile("s")).toEqual({ refused: "GPU needs the ONNX backend" });
+  expect(h.sent.filter(m => m.kind === "control")).toHaveLength(0);
+  h.reply(undefined, { runtimeProfile: "cpu", gpuAvailable: true });
+  expect(repeatUi.profileToggle(h.ui.view("s"))).toEqual({ label: "CPU", muted: false, clickable: true });
+  expect(await h.ui.toggleProfile("s")).toEqual({});
+  expect(h.sent.filter(m => m.kind === "control").at(-1)).toMatchObject({ kind: "control", instance: "a", sessionID: "s", action: "profile:cuda13" });
+  // Not optimistic: the label waits for the confirmed reply.
+  expect(h.ui.view("s").runtimeProfile).toBe("cpu");
+  const hello = h.sent.filter(m => m.kind === "hello").at(-1)!;
+  h.reply(hello, { runtimeProfile: "cuda13", gpuAvailable: false, gpuReason: "GPU not qualified" });
+  h.time(3100);
+  expect(repeatUi.profileToggle(h.ui.view("s"))).toEqual({ label: "GPU", muted: false, clickable: true });
+  // Switching back to CPU is always offered, even when GPU is no longer available.
+  expect(await h.ui.toggleProfile("s")).toEqual({});
+  expect(h.sent.filter(m => m.kind === "control").at(-1)).toMatchObject({ action: "profile:cpu" });
+  h.ui.dispose();
+  expect(await h.ui.toggleProfile("s")).toBeUndefined();
+});
+
+test("unavailable GPU without a reason still refuses with a fallback message", async () => {
+  const h = renewalHarness(); await h.accept();
+  h.time(2750); h.ui.refresh("s"); await Promise.resolve();
+  h.reply(undefined, { runtimeProfile: "cpu" });
+  expect(await h.ui.toggleProfile("s")).toEqual({ refused: "GPU is not available." });
+  expect(h.sent.filter(m => m.kind === "control")).toHaveLength(0);
+  h.ui.dispose();
+});
