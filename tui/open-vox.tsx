@@ -97,11 +97,9 @@ function Block(props: { ctx: Plugin.Context; sessionID: string }) {
       flexDirection="row"
       alignItems="center"
       justifyContent="center"
-      paddingLeft={0}
-      paddingRight={0}
-      paddingTop={1}
-      paddingBottom={1}
-      backgroundColor={active?.() ? theme().warning : theme().backgroundElement}
+      paddingLeft={1}
+      paddingRight={1}
+      backgroundColor={disabled() ? theme().background : active?.() ? theme().warning : theme().backgroundElement}
       onMouseDown={buttonHandlers(onClick, disabled, onRelease).onMouseDown}
       onMouseUp={buttonHandlers(onClick, disabled, onRelease).onMouseUp}
     >
@@ -110,7 +108,7 @@ function Block(props: { ctx: Plugin.Context; sessionID: string }) {
   )
 
   return (
-    <box flexDirection="column" gap={1}>
+    <box flexDirection="column" gap={0}>
       <box flexDirection="row" gap={1}>
         <box flexShrink={0} width={1} onMouseDown={toggleService.onMouseDown}>
           <text fg={iconColor()}>{icon().tone === "unknown" ? "\u25CB" : "\u25CF"}</text>
@@ -123,10 +121,17 @@ function Block(props: { ctx: Plugin.Context; sessionID: string }) {
           </span>
         </text>
       </box>
+      <text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>
       <box flexDirection="row">
-        <text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>
-        <box flexShrink={0} paddingLeft={1} onMouseDown={toggleProfile.onMouseDown}>
-          <text fg={profile().muted ? theme().textMuted : theme().text}><b>{profile().label}</b></text>
+        <box
+          onMouseDown={toggleProfile.onMouseDown}
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={theme().backgroundElement}
+        >
+          <text fg={profile().muted ? theme().textMuted : theme().text}>
+            <span style={{ fg: theme().textMuted }}>Runtime: </span><b>{profile().label}</b>
+          </text>
         </box>
       </box>
       <box flexDirection="row" gap={1}>
