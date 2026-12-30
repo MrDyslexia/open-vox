@@ -208,6 +208,53 @@ describe("kokoro engine", () => {
       expect(spawned).toBe(1);
     } finally { await engine.dispose!(); rmSync(home, { recursive: true, force: true }); }
   });
+  test("split GPU plans reuse one resolver and one synthesizer, then release both", async () => {
+    const started: string[] = [], closed: string[] = [];
+    let holdResolver = false;
+    const engine = kokoroEngine({ python: "cpu", script: "worker.py", modelPath: "model", voicesPath: "voices",
+      voices: { es: "em_alex", en: "af_heart" }, speed: 1, tmpDir: "tmp", unlink() {}, workerIdentity: () => "assets",
+      narrationRuntime: () => ({ backend: "torch", python: "lid-python", kokoroPython: "kokoro-python", lidManifest: "manifest" }),
+      worker: { spawn: (command, args) => {
+        started.push(command);
+        const c = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
+          kill() { closed.push(command); queueMicrotask(() => c.emit("close", 0)); return true; } });
+        const id = { v: 1, owner: args[args.indexOf("--owner") + 1], generation: args[args.indexOf("--generation") + 1] };
+        const emit = (value: object) => queueMicrotask(() => c.stdout.write(JSON.stringify({ ...id, ...value }) + "\n"));
+        c.stdin.on("data", raw => {
+          const r = JSON.parse(raw.toString());
+          const resolution = { resolvedSchemaVersion: 1, synthesisReady: true, marker: "quoted \"key\": text" };
+          if (command === "lid-python") {
+            expect(r.mode).toBe("plan");
+            if (holdResolver) return;
+            emit({ type: "result", request: r.request, code: 0, diagnostics: ["lid-torch-device-cpu"], resolution: JSON.stringify(resolution) });
+          } else {
+            expect(r.input).toEqual(resolution);
+            emit({ type: "result", request: r.request, code: 0, diagnostics: ["kokoro-onnx-provider-cuda"] });
+          }
+        });
+        emit({ type: "ready" });
+        return c as WorkerChild;
+      } }, run: () => { throw Error("unexpected direct runner"); } });
+    try {
+      for (const text of ["First request", "Second request"]) {
+        const request = engine.synthesizePlan!(createNarrationPlan(text, "es"), "out.wav");
+        expect(await request.exited).toBe(0);
+        expect(request.devices?.()).toEqual({ lid: "cpu", kokoro: "gpu" });
+      }
+      expect(started).toEqual(["lid-python", "kokoro-python"]);
+      holdResolver = true;
+      const cancelled = engine.synthesizePlan!(createNarrationPlan("Cancelled request", "es"), "out.wav");
+      cancelled.kill();
+      expect(await cancelled.exited).toBe(1);
+      expect(cancelled.devices?.()).toBeUndefined();
+      expect(closed).toEqual(["lid-python"]);
+      holdResolver = false;
+      expect(await engine.synthesizePlan!(createNarrationPlan("After cancellation", "es"), "out.wav").exited).toBe(0);
+      expect(started).toEqual(["lid-python", "kokoro-python", "lid-python"]);
+      engine.release!();
+    } finally { await engine.dispose!(); }
+    expect(closed).toEqual(["lid-python", "lid-python", "kokoro-python"]);
+  });
   test("retains per-process selected devices for direct and planned helpers without mixing runs", async () => {
     const runner = narrationRunner();
     for (const flags of [[], ["--plan-json"]]) {

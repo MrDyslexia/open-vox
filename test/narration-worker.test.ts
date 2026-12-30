@@ -253,3 +253,26 @@ test("sink retains a cancelled candidate until child close, preserves B, and Rep
   await sink.repeat!("B", 1); expect(cb.requests).toHaveLength(1); expect(h.children).toHaveLength(2);
   const done = sink.dispose!(); cb.close(); await done;
 });
+test("release cancels resolver admission waiting for a retired child", async () => {
+  const { worker, children } = harness();
+  const resolverLaunch = { ...launch, resolveOnly: true };
+  const plan = { ...payload, mode: "plan", input: {}, output: "" };
+  const first = worker.request(resolverLaunch, plan);
+  const old = children[0]!;
+  old.ready();
+  old.result({ resolution: JSON.stringify({ resolvedSchemaVersion: 1, synthesisReady: true }) });
+  expect(await first.exited).toBe(0);
+  worker.release();
+  const waiting = worker.request(resolverLaunch, plan);
+  worker.release();
+  old.close();
+  try {
+    await tick();
+    expect(children).toHaveLength(1);
+    expect(await waiting.exited).toBe(1);
+  } finally {
+    const disposed = worker.dispose();
+    for (const child of children.slice(1)) child.close();
+    await disposed;
+  }
+});
