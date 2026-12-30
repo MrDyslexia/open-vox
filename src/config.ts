@@ -17,6 +17,10 @@ export type Config = {
   engine: EngineName;
   narrationBackend: NarrationBackend;
   runtimeProfile: RuntimeProfile;
+  /** Speak OpenCode questions (with their option names) as they appear mid-turn. */
+  narrateQuestions: boolean;
+  /** Play a short sound when OpenCode asks for a permission. */
+  permissionSound: boolean;
 };
 export type ConfigPatch = {
   narrationLanguage?: Language;
@@ -27,6 +31,8 @@ export type ConfigPatch = {
   engine?: EngineName;
   narrationBackend?: NarrationBackend;
   runtimeProfile?: RuntimeProfile;
+  narrateQuestions?: boolean;
+  permissionSound?: boolean;
 };
 export type ConfigFs = {
   read: (path: string) => string;
@@ -64,6 +70,8 @@ export const DEFAULT_CONFIG: Config = {
   engine: "auto",
   narrationBackend: "torch",
   runtimeProfile: "cpu",
+  narrateQuestions: true,
+  permissionSound: true,
 };
 
 const ENGINES: readonly EngineName[] = ["auto", "kokoro", "piper", "sapi"];
@@ -107,6 +115,9 @@ export function parseConfig(raw: unknown): Config {
     engine: ENGINES.includes(input.engine as EngineName) ? (input.engine as EngineName) : DEFAULT_CONFIG.engine,
     narrationBackend: input.narrationBackend === "onnx" ? "onnx" : "torch",
     runtimeProfile: input.runtimeProfile === "cuda13" ? "cuda13" : "cpu",
+    // Opt-out flags: anything but an explicit false keeps the default (on).
+    narrateQuestions: input.narrateQuestions !== false,
+    permissionSound: input.permissionSound !== false,
   };
 }
 

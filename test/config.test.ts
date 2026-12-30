@@ -33,7 +33,7 @@ describe("parseConfig", () => {
     expect(JSON.parse(fs.files.get(PATH)!).narrationLanguage).toBe("en");
   });
   test("defaults to Alex for Spanish, speed 1, auto engine, with no runtime flags", () => {
-    expect(DEFAULT_CONFIG).toEqual({ voices: { es: "em_alex", en: "af_heart" }, toneVoice: { es: "", en: "" }, toneWeight: { es: 0, en: 0 }, speed: 1, engine: "auto", narrationLanguage: "es", narrationBackend: "torch", runtimeProfile: "cpu" });
+    expect(DEFAULT_CONFIG).toEqual({ voices: { es: "em_alex", en: "af_heart" }, toneVoice: { es: "", en: "" }, toneWeight: { es: 0, en: 0 }, speed: 1, engine: "auto", narrationLanguage: "es", narrationBackend: "torch", runtimeProfile: "cpu", narrateQuestions: true, permissionSound: true });
     expect(parseConfig(undefined)).toEqual(DEFAULT_CONFIG);
   });
   test("narration backend defaults to torch, validates, persists, and old files without the key keep working", () => {
@@ -211,4 +211,15 @@ describe("runtime profile gate", () => {
     expect(runtimeProfileRefusal("cuda13", () => { throw new Error("boom"); }))
       .toBe("Kokoro GPU not qualified (gpu-status-unavailable): see open-vox doctor");
   });
+});
+
+test("narrateQuestions and permissionSound default on, accept only an explicit false, and survive patches", () => {
+  expect(DEFAULT_CONFIG).toMatchObject({ narrateQuestions: true, permissionSound: true });
+  for (const bad of [undefined, "false", 0, null, {}]) {
+    expect(parseConfig({ narrateQuestions: bad, permissionSound: bad })).toMatchObject({ narrateQuestions: true, permissionSound: true });
+  }
+  expect(parseConfig({ narrateQuestions: false, permissionSound: false })).toMatchObject({ narrateQuestions: false, permissionSound: false });
+  const fs = memoryFs(JSON.stringify({ speed: 1.2 }));
+  writeConfig({ narrateQuestions: false }, PATH, fs);
+  expect(readConfig(PATH, fs)).toMatchObject({ narrateQuestions: false, permissionSound: true, speed: 1.2 });
 });

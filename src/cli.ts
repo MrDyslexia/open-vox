@@ -65,6 +65,8 @@ Controls (apply immediately, no restart)
   language es|en                           Narration base language (one voice per utterance)
   narration-backend [torch|onnx]           Show or select the contextual LID backend (default torch; onnx needs setup narration-onnx)
   runtime-profile [cpu|cuda13]             Select cuda13 once the Kokoro GPU env is qualified (LID uses GPU only with onnx + its own qualification)
+  narrate-questions [on|off]               Speak OpenCode questions and their option names mid-turn (default on)
+  permission-sound [on|off]                Play a short sound when OpenCode asks for a permission (default on)
   say <text>                                Speak a test sentence
   config path|show|reset                    Inspect or reset the settings file
 
@@ -140,6 +142,8 @@ function status(deps: CliDeps): void {
   deps.out(`narration language: ${config.narrationLanguage}`);
   deps.out(`narration backend: ${config.narrationBackend}`);
   deps.out(`runtime profile: ${config.runtimeProfile}`);
+  deps.out(`narrate questions: ${config.narrateQuestions ? "on" : "off"}`);
+  deps.out(`permission sound: ${config.permissionSound ? "on" : "off"}`);
   deps.out(`plugin: ${state.plugin ? "installed" : "not installed"}`);
   deps.out(`sidebar block: ${state.tuiFile && state.tuiRegistered ? "installed" : "not installed"}`);
   deps.out(`config file: ${deps.configPath}`);
@@ -215,6 +219,17 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
       if (args.length !== 1 || (language !== "es" && language !== "en")) return usage(deps, "Usage: open-vox language es|en");
       deps.writeConfig({ narrationLanguage: language });
       deps.out(`Narration language set to ${language}.`);
+      return 0;
+    }
+    case "narrate-questions":
+    case "permission-sound": {
+      const key = command === "narrate-questions" ? "narrateQuestions" : "permissionSound";
+      const label = command === "narrate-questions" ? "Question narration" : "Permission sound";
+      const value = args[0];
+      if (args.length === 0) { deps.out(`${label}: ${deps.readConfig()[key] ? "on" : "off"}.`); return 0; }
+      if (args.length !== 1 || (value !== "on" && value !== "off")) return usage(deps, `Usage: open-vox ${command} [on|off]`);
+      deps.writeConfig({ [key]: value === "on" });
+      deps.out(`${label} ${value}.`);
       return 0;
     }
     case "runtime-profile": {

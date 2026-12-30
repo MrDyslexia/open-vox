@@ -55,6 +55,8 @@ no restart, even while OpenCode is running.
 | `open-vox speed <0.5-2>` | Speaking speed |
 | `open-vox engine auto\|kokoro\|piper\|sapi` | Speech engine |
 | `open-vox language es\|en` | Set the narration base language; preserve both voice slots |
+| `open-vox narrate-questions [on\|off]` | Speak OpenCode questions mid-turn: the question plus only the option names, never descriptions (default on) |
+| `open-vox permission-sound [on\|off]` | Play a short system sound when OpenCode asks for a permission instead of reading it (default on) |
 | `open-vox say <text>` | Speak a test sentence with the current settings |
 | `open-vox config path\|show\|reset` | Inspect or reset the settings file |
 
