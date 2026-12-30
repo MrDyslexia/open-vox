@@ -21,6 +21,12 @@ PHONEME_LIMIT = 510
 STYLE_PROSODY_OFFSET = 128
 SAMPLE_RATE = 24000
 BLOCK_PAUSE_SECONDS = 0.18
+# Kokoro runs through one phoneme string without stopping at punctuation, so a single paragraph sounds flat.
+# The synthesizer cuts the phonemes at sentence/clause marks and adds explicit silence between the pieces.
+SENTENCE_PAUSE_SECONDS = 0.30
+CLAUSE_PAUSE_SECONDS = 0.12
+# A clause shorter than this stays with its sentence: tiny model calls sound choppy.
+MIN_CLAUSE_PHONEMES = 24
 MAX_AUDIO_SAMPLES = SAMPLE_RATE * 600
 
 
@@ -241,6 +247,37 @@ def prepare_chunks(envelope, phonemize, vocab):
     return chunks
 
 
+_CLOSING = '"\'»”’)\\]'
+_SENTENCE_END = re.compile(r'[.!?…]+[' + _CLOSING + r']{0,2}(?=\s)')
+_CLAUSE_END = re.compile(r'[,;:][' + _CLOSING + r']{0,2}(?=\s)')
+
+
+def split_for_pauses(phonemes):
+    """Cut a phoneme string after sentence marks (and long clauses) as (piece, silence-after) pairs.
+
+    Marks only count when whitespace follows, so decimals and abbreviations never split. The last
+    piece carries no pause: whatever follows (a block, the end of the audio) owns that boundary.
+    """
+    text = phonemes.strip()
+    pieces, start = [], 0
+    marks = sorted([(m.end(), SENTENCE_PAUSE_SECONDS) for m in _SENTENCE_END.finditer(text)]
+                   + [(m.end(), CLAUSE_PAUSE_SECONDS) for m in _CLAUSE_END.finditer(text)])
+    for end, pause in marks:
+        if end <= start:
+            continue
+        piece = text[start:end].strip()
+        if pause == CLAUSE_PAUSE_SECONDS and len(piece) < MIN_CLAUSE_PHONEMES:
+            continue
+        pieces.append([piece, pause])
+        start = end
+    rest = text[start:].strip()
+    if rest:
+        pieces.append([rest, 0.0])
+    if pieces:
+        pieces[-1][1] = 0.0
+    return [(piece, pause) for piece, pause in pieces if piece]
+
+
 def pack_block(fragments, vocab):
     """G2P boundaries are trace boundaries, not automatic inference boundaries.
 
@@ -329,18 +366,24 @@ def synthesize_envelope(envelope, kokoro, voice, speed, output, phonemize, tone_
         style = blend_tone_style(style, kokoro.get_voice_style(tone_voice), float(tone_weight))
     parts, count = [], 0
     for chunk in chunks:
-        samples, rate = kokoro.create(chunk['phonemes'], voice=style, speed=speed, is_phonemes=True,
-                                      sentence_pause=0.0, clause_pause=0.0)
-        samples = np.asarray(samples)
-        if rate != SAMPLE_RATE or samples.ndim != 1 or not samples.size or not np.isfinite(samples).all():
-            raise ValueError('invalid-generated-audio')
         silence = int(chunk['pauseBefore'] * SAMPLE_RATE)
-        count += samples.size + silence
-        if count > MAX_AUDIO_SAMPLES:
-            raise ValueError('generated-audio-limit')
+        count += silence
         if silence:
             parts.append(np.zeros(silence, dtype=np.float32))
-        parts.append(samples)
+        # One model call per sentence; the model itself adds no pause (0.0) and the silence is explicit.
+        for piece, pause in split_for_pauses(chunk['phonemes']) or [(chunk['phonemes'], 0.0)]:
+            samples, rate = kokoro.create(piece, voice=style, speed=speed, is_phonemes=True,
+                                          sentence_pause=0.0, clause_pause=0.0)
+            samples = np.asarray(samples)
+            if rate != SAMPLE_RATE or samples.ndim != 1 or not samples.size or not np.isfinite(samples).all():
+                raise ValueError('invalid-generated-audio')
+            gap = int(pause * SAMPLE_RATE)
+            count += samples.size + gap
+            if count > MAX_AUDIO_SAMPLES:
+                raise ValueError('generated-audio-limit')
+            parts.append(samples)
+            if gap:
+                parts.append(np.zeros(gap, dtype=np.float32))
     # No final path exists until every bounded inference succeeds. A write failure
     # removes the candidate; cache ownership/kill cleanup remains with the sink.
     try:

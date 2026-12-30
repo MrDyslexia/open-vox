@@ -34,6 +34,37 @@ function DurationMs {
   if ($mp.NaturalDuration.HasTimeSpan) { [int]$mp.NaturalDuration.TimeSpan.TotalMilliseconds } else { -1 }
 }
 
+# WPF MediaPlayer drops the first ~0.5 s of audio whenever a playback starts at SpeedRatio != 1 (measured:
+# the clock jumps to ~500 ms at once). For such playbacks the file is replayed from a copy that starts with
+# silence, so the dropped half second is silence instead of the first words. Rate 1 plays the original file.
+$padMs = 600
+$st_tmp = $null
+function ClearTmp {
+  if ($script:st_tmp) { try { Remove-Item -LiteralPath $script:st_tmp -Force -ErrorAction Stop } catch {}; $script:st_tmp = $null }
+}
+function PaddedCopy([string]$path) {
+  try {
+    $b = [System.IO.File]::ReadAllBytes($path)
+    if ($b.Length -lt 44 -or [System.Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'RIFF') { return $null }
+    $at = 12; $align = 0; $rate = 0; $bits = 0; $dataAt = -1; $dataLen = 0
+    while ($at + 8 -le $b.Length) {
+      $id = [System.Text.Encoding]::ASCII.GetString($b, $at, 4); $len = [BitConverter]::ToUInt32($b, $at + 4)
+      if ($id -eq 'fmt ') { $align = [BitConverter]::ToUInt16($b, $at + 20); $rate = [BitConverter]::ToUInt32($b, $at + 12); $bits = [BitConverter]::ToUInt16($b, $at + 22) }
+      if ($id -eq 'data') { $dataAt = $at; $dataLen = $len; break }
+      $at += 8 + $len + ($len -band 1)
+    }
+    if ($dataAt -lt 0 -or $align -le 0 -or $bits -lt 16 -or $dataLen -gt ($b.Length - $dataAt - 8)) { return $null }
+    $pad = [int]([math]::Round($rate * $padMs / 1000.0)) * $align
+    $out = New-Object byte[] ($b.Length + $pad)
+    [Array]::Copy($b, 0, $out, 0, $dataAt + 8)
+    [Array]::Copy($b, $dataAt + 8, $out, $dataAt + 8 + $pad, $b.Length - $dataAt - 8)
+    [BitConverter]::GetBytes([uint32]($dataLen + $pad)).CopyTo($out, $dataAt + 4)
+    [BitConverter]::GetBytes([uint32]($out.Length - 8)).CopyTo($out, 4)
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("open-vox-pad-{0}.wav" -f $PID)
+    [System.IO.File]::WriteAllBytes($tmp, $out)
+    return $tmp
+  } catch { return $null }
+}
 $st = @{ state = 'idle'; rate = 1.0; quit = $false }
 $mp = New-Object System.Windows.Media.MediaPlayer
 $mp.Volume = $(if ($mute) { 0.0 } else { 1.0 })
@@ -48,6 +79,7 @@ $mp.add_MediaOpened([EventHandler]{
 $mp.add_MediaEnded([EventHandler]{
   $st.state = 'idle'
   $mp.Close()
+  ClearTmp
   Emit @{ event = 'ended' }
 })
 $mp.add_MediaFailed([EventHandler[System.Windows.Media.ExceptionEventArgs]]{
@@ -66,8 +98,11 @@ function Handle([string]$line) {
     'play' {
       $mp.Close()
       if (-not [System.IO.File]::Exists($arg)) { $st.state = 'idle'; Emit @{ event = 'error'; message = 'file not found' }; return }
+      ClearTmp
+      $source = $arg
+      if ($st.rate -ne 1) { $padded = PaddedCopy $arg; if ($padded) { $script:st_tmp = $padded; $source = $padded } }
       $st.state = 'opening'
-      $mp.Open((New-Object Uri ([System.IO.Path]::GetFullPath($arg))))
+      $mp.Open((New-Object Uri ([System.IO.Path]::GetFullPath($source))))
     }
     'pause' {
       if ($st.state -eq 'playing') { $mp.Pause(); $st.state = 'paused' }
@@ -86,13 +121,14 @@ function Handle([string]$line) {
     'stop' {
       $mp.Stop()
       $mp.Close()
+      ClearTmp
       $st.state = 'idle'
       Emit @{ event = 'stopped' }
     }
     'status' {
       Emit @{ event = 'position'; ms = [int]$mp.Position.TotalMilliseconds; durationMs = (DurationMs); state = $st.state; rate = $st.rate }
     }
-    'quit' { $mp.Close(); $st.quit = $true }
+    'quit' { $mp.Close(); ClearTmp; $st.quit = $true }
     default { Emit @{ event = 'error'; message = "unknown command: $cmd" } }
   }
 }
