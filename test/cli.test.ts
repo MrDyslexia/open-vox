@@ -521,3 +521,37 @@ describe("narration-backend", () => {
     expect(h.config().narrationBackend).toBe("torch");
   });
 });
+
+describe("mid-turn announcements", () => {
+  test.each([
+    ["narrate-questions", "narrateQuestions", "Question narration"],
+    ["permission-sound", "permissionSound", "Permission sound"],
+  ] as const)("%s defaults on, toggles, persists only its own key and validates", async (command, key, label) => {
+    const h = harness();
+    expect(await runCli([command], h.deps)).toBe(0);
+    expect(h.out).toEqual([`${label}: on.`]);
+    expect(await runCli([command, "off"], h.deps)).toBe(0);
+    expect(h.config()[key]).toBe(false);
+    expect(h.config().speed).toBe(1);
+    expect(h.out.at(-1)).toBe(`${label} off.`);
+    expect(await runCli([command], h.deps)).toBe(0);
+    expect(h.out.at(-1)).toBe(`${label}: off.`);
+    expect(await runCli([command, "on"], h.deps)).toBe(0);
+    expect(h.config()[key]).toBe(true);
+    for (const bad of [["maybe"], ["ON"], ["on", "x"], [""]]) {
+      const before = JSON.stringify(h.config());
+      expect(await runCli([command, ...bad], h.deps)).toBe(2);
+      expect(JSON.stringify(h.config())).toBe(before);
+    }
+    expect(h.err.join("\n")).toContain(`Usage: open-vox ${command} [on|off]`);
+  });
+  test("help and status list both settings", async () => {
+    const help = (await run(["help"])).h.out.join("\n");
+    expect(help).toContain("narrate-questions [on|off]");
+    expect(help).toContain("permission-sound [on|off]");
+    const h = harness();
+    await runCli(["status"], h.deps);
+    expect(h.out.join("\n")).toContain("narrate questions: on");
+    expect(h.out.join("\n")).toContain("permission sound: on");
+  });
+});

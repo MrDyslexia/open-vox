@@ -13,6 +13,7 @@ import { AudioCache, type AudioStore } from "./audio-cache";
 import { createRepeatControl, isPlaybackSpeed, profileOfAction, speedOfAction, type PlaybackSpeed,
   type RuntimeProfile, type RuntimeStatus } from "./repeat-control";
 import { flattenNarrationPlan } from "./narration-plan";
+import { createAttention, windowsChime, type Attention } from "./attention";
 
 type Result<T> = { data?: T; error?: unknown };
 export type Client = {
@@ -375,7 +376,8 @@ const pauseSink = (sink: SpeechSink) => (sink.pause ? sink.pause() : sink.stop()
 
 export function createOpenVox(client: Client, directory: string, sink: SpeechSink,
   pause: PauseState = createPauseState(() => pauseSink(sink), () => sink.resume?.(), { onDisable: () => disableService(sink) }),
-  controlOptions?: { publish: (command: string) => Promise<void>; instance?: string; profile?: RuntimeProfileControl }): Hooks {
+  controlOptions?: { publish: (command: string) => Promise<void>; instance?: string; profile?: RuntimeProfileControl },
+  attention?: Attention): Hooks {
   const coordinator = createCoordinator(client, directory, sink, {
     isPaused: pause.isPaused, isEnabled: pause.isEnabled,
     onInvalidate: (sessionID, deleted) => {
@@ -385,14 +387,23 @@ export function createOpenVox(client: Client, directory: string, sink: SpeechSin
     },
   });
   const profile = controlOptions?.profile;
+  /** The last spoken question, only while its audio is the one the sink retains (so repeat can replay it). */
+  const questionTarget = (sessionID?: string) => {
+    const question = attention?.last(), audio = sink.status?.();
+    return question && audio && audio.sessionID === question.sessionID && audio.messageID === question.messageID &&
+      (sessionID === undefined || sessionID === question.sessionID) ? question : undefined;
+  };
   const control = controlOptions && createRepeatControl({ publish: controlOptions.publish, instance: controlOptions.instance,
     runtime: profile && (() => profile.status()),
     view: coordinator.view,
-    refresh: coordinator.refresh,
+    // A retained question audio is its own repeat target: it has no persisted final response to discover.
+    refresh: async (sessionID, force) => questionTarget(sessionID) ? true : await coordinator.refresh(sessionID, force),
     status: () => sink.status?.(), isPaused: pause.isPaused, isEnabled: pause.isEnabled,
     devices: (sessionID) => sink.devices?.(sessionID),
     stats: (sessionID) => sink.stats?.(sessionID),
     latest: () => {
+      const question = questionTarget();
+      if (question) return { ...question, busy: false };
       const target = coordinator.latest();
       return target && { sessionID: target.selection.sessionID, messageID: target.selection.messageID, busy: target.busy };
     },
@@ -431,6 +442,8 @@ export function createOpenVox(client: Client, directory: string, sink: SpeechSin
   let disposed = false;
   const event: NonNullable<Hooks["event"]> = async (input) => {
     if (disposed) return;
+    // Mid-turn questions and permissions are independent of the final-response coordinator; never awaited, never throws.
+    attention?.handle(input.event);
     if (input.event.type === "tui.command.execute" && await control?.handle(input.event.properties.command)) return;
     await coordinator.event(input);
   };
@@ -645,7 +658,10 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
     // Leaving the old runtime must free its model now (VRAM when leaving GPU), not on the next utterance.
     onApplied: () => sink.release?.(),
     write: (next) => { writeRuntimeProfile(next, configPath(process.env)); } });
-  const hooks = createOpenVox(traced, directory, withPause(logged, isPaused, pause.isEnabled), pause, {
+  const guarded = withPause(logged, isPaused, pause.isEnabled);
+  const attention = createAttention({ sink: guarded, chime: windowsChime(), log,
+    settings: () => config(), isPaused, isEnabled: pause.isEnabled });
+  const hooks = createOpenVox(traced, directory, guarded, pause, {
     instance: cache?.instance,
     profile,
     publish: async (command) => {
@@ -653,7 +669,7 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
         body: { type: "tui.command.execute", properties: { command } }, signal: AbortSignal.timeout(2000) });
       if (result.error || !result.data) throw new Error("Repeat status transport failed");
     },
-  });
+  }, attention);
   return { ...hooks, dispose: async () => {
     try { await hooks.dispose?.(); } finally { await player?.dispose(); }
   } };
