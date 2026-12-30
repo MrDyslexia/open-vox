@@ -50,6 +50,7 @@ class RuntimeDeviceTests(unittest.TestCase):
         runner = Mock(side_effect=subprocess.TimeoutExpired('probe', 2))
         self.assertFalse(device.cuda_driver_available(run=runner))
         self.assertEqual(runner.call_args.kwargs['timeout'], 2)
+        self.assertIs(runner.call_args.kwargs['stdin'], subprocess.DEVNULL)
         self.assertIs(runner.call_args.kwargs['stdout'], subprocess.DEVNULL)
         self.assertIs(runner.call_args.kwargs['stderr'], subprocess.DEVNULL)
         self.assertIn('-B', runner.call_args.args[0])
