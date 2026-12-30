@@ -49,27 +49,29 @@ test("device status ignores malformed and uncorrelated replies; Off and conflict
   h.ui.dispose();
 });
 
-test("sidebar device row is muted below the title and before buttons, and TSX transpiles", () => {
+test("sidebar device row lives inside the Stats collapsible, muted, and TSX transpiles", () => {
   const source = readFileSync(new URL("../tui/open-vox.tsx", import.meta.url), "utf8");
   const row = '<text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>';
   expect(source.indexOf(row)).toBeGreaterThan(source.indexOf("<b>Open-Vox</b>"));
-  expect(source.indexOf(row)).toBeLessThan(source.indexOf('{button(() => (paused()'));
+  expect(source.indexOf(row)).toBeGreaterThan(source.indexOf('{button(() => (paused()'));
+  expect(source.indexOf(row)).toBeGreaterThan(source.indexOf('Stats</b>'));
   expect(new Bun.Transpiler({ loader: "tsx" }).transformSync(source)).toContain("deviceLabel(view())");
 });
 
-test("sidebar controls use padded chips with a distinct disabled state", () => {
+test("sidebar controls are one-line buttons with a distinct disabled state and never wrap", () => {
   const source = readFileSync(new URL("../tui/open-vox.tsx", import.meta.url), "utf8");
-  expect(source).toContain("paddingLeft={1}");
-  expect(source).toContain("paddingRight={1}");
+  expect(source).toContain("height={1}");
+  expect(source).toContain('wrapMode="none"');
+  expect(source).toContain("flexShrink={0}");
   expect(source).toContain("disabled() ? theme().background : active?.() ? theme().warning");
   expect(source).toContain("Runtime: ");
   expect(source).toContain('<box flexDirection="column" gap={0}>');
 });
 
-test("V1 Runtime chip sits below the device row, toggles through repeat-ui and toasts refusals with the V1 API", () => {
+test("V1 Runtime chip sits above the buttons, toggles through repeat-ui and toasts refusals with the V1 API", () => {
   const source = readFileSync(new URL("../tui/open-vox.tsx", import.meta.url), "utf8");
   const row = '<text fg={theme().textMuted} wrapMode="word">{deviceLabel(view())}</text>';
-  expect(source.indexOf("Runtime: ")).toBeGreaterThan(source.indexOf(row));
+  expect(source.indexOf("Runtime: ")).toBeLessThan(source.indexOf(row));
   expect(source.indexOf("Runtime: ")).toBeLessThan(source.indexOf('{button(() => (paused()'));
   expect(source).toContain("repeat.toggleProfile(session())");
   expect(source).toContain('props.api.ui.toast({ variant: "warning", message: result.refused })');
@@ -605,14 +607,14 @@ test("rate button shares one row with the other three buttons, confirmed fresh g
   const source = readFileSync(new URL("../tui/open-vox.tsx", import.meta.url), "utf8");
   expect(source).toContain("repeat.cycleSpeed("); expect(source).toContain("speedLabel(view().playbackSpeed)");
   expect(source).toContain("!canSetSpeed(view()) || !canSetSpeed(repeat.view(session()))");
-  // No empty spacer slots: all four buttons are real buttons in one row, in this order.
+  // No empty spacer slots: all four buttons are real buttons in a 2x2 grid, in this order.
   expect(source.match(/<box flexGrow=\{1\} flexBasis=\{0\} minWidth=\{8\} \/>/g)).toBeNull();
   const order = ['(paused() ? "Resume" : "Pause")', 'button(() => "Voice"', 'button(() => view().canRepeat ? "Repeat" : "Speak"', "speedLabel(view()"]
     .map((marker) => source.indexOf(marker, source.indexOf("return (")));
   expect(order.every((i) => i > 0)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
   const buttonRows = source.slice(source.indexOf("return ("), source.lastIndexOf("</box>\n  )")).match(/<box flexDirection="row" gap=\{1\}>/g);
-  expect(buttonRows).toHaveLength(2); // header row + one button row
+  expect(buttonRows).toHaveLength(4); // header row + two button rows (2x2 grid) + Stats title row
   expect(source).not.toMatch(/writeConfig\(\s*\{\s*(speed|playbackSpeed)/);
   expect(source).toMatch(/button\(\(\) => "Voice", chooseVoice, undefined, true\)/);
   expect(source).toContain("repeat.togglePause("); expect(source).toContain("repeat.toggleEnabled(");

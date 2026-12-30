@@ -1322,6 +1322,33 @@ describe("plugin entry point", () => {
     expect(failing.set("cpu")).toBe("config.json could not be updated");
   });
 
+  test("runtime profile change unloads the model once, never on refusal, no-op or write failure", () => {
+    let config = { ...DEFAULT_CONFIG }, qualified = true;
+    const applied: string[] = [];
+    const r = plugin.createRuntimeProfileControl({ config: () => config, now: () => 0,
+      gpuStatus: () => ({ qualified, code: qualified ? "qualified-cuda13" : "gpu-profile-unqualified" }),
+      onApplied: p => { applied.push(p); },
+      write: p => { config = { ...config, runtimeProfile: p }; } });
+    r.set("cuda13"); r.set("cuda13"); r.set("cpu"); r.set("cpu");
+    expect(applied).toEqual(["cuda13", "cpu"]);
+    qualified = false; r.set("cuda13");
+    expect(applied).toEqual(["cuda13", "cpu"]);
+    const failing = plugin.createRuntimeProfileControl({ config: () => ({ ...DEFAULT_CONFIG, runtimeProfile: "cuda13" }),
+      gpuStatus: () => ({ qualified: true, code: "qualified-cuda13" }), onApplied: p => { applied.push(p); },
+      write: () => { throw new Error("disk"); } });
+    failing.set("cpu"); expect(applied).toEqual(["cuda13", "cpu"]);
+  });
+
+  test("sink release unloads the engine model without stopping anything else", () => {
+    let releases = 0, stops = 0;
+    const engine = Object.assign((() => ({ exited: Promise.resolve(0), kill() {} })) as any,
+      { release: () => { releases++; }, kill() { stops++; } });
+    const sink = createSpeechSink({ enabled: true, engine });
+    sink.release!(); expect(releases).toBe(1);
+    expect(plugin.withPause(sink, () => false).release).toBeDefined();
+    plugin.withPause(sink, () => false).release!(); expect(releases).toBe(2);
+  });
+
   test("two plugin instances stay isolated even when they receive the same control event", async () => {
     await withPluginEnv(undefined, async () => {
       const a = await boot(), b = await boot();

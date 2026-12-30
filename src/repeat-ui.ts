@@ -1,14 +1,49 @@
 import { randomUUID } from "node:crypto";
 import { CONTROL_TTL, decodeCommand, encodeCommand, nextPlaybackSpeed, profileAction, speedAction,
-  type ControlAction, type ControlMessage, type PlaybackSpeed, type ModelDevice, type RuntimeProfile } from "./repeat-control";
+  type ControlAction, type ControlMessage, type PlaybackSpeed, type ModelDevice, type NarrationStats, type RuntimeProfile } from "./repeat-control";
 
 /** Confirmed instance state only; undefined is neutral, never an optimistic On/Off. */
 export type SidebarView = { paused: boolean | undefined; enabled: boolean | undefined; canControl: boolean; canRepeat: boolean; canSpeak?: boolean; playbackSpeed: PlaybackSpeed | undefined; lidDevice?: ModelDevice; kokoroDevice?: ModelDevice;
-  runtimeProfile?: RuntimeProfile; gpuAvailable?: boolean; gpuReason?: string };
+  runtimeProfile?: RuntimeProfile; gpuAvailable?: boolean; gpuReason?: string; stats?: NarrationStats };
+const sameStats = (a?: NarrationStats, b?: NarrationStats) => a === b ||
+  (!!a && !!b && a.prepMs === b.prepMs && a.synthMs === b.synthMs && a.totalMs === b.totalMs && a.chars === b.chars && a.audioMs === b.audioMs);
+
+const seconds = (ms: number) => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
+/** Lines of the collapsible Stats block; the first is the one-line summary shown while collapsed. */
+export const statsLines = (stats: NarrationStats | undefined): { summary: string; rows: string[] } => {
+  if (!stats) return { summary: "no data yet", rows: ["No narration measured yet"] };
+  const rate = stats.synthMs > 0 ? `${Math.round(stats.chars / (stats.synthMs / 1000))} chars/s` : undefined;
+  const realtime = stats.audioMs && stats.synthMs > 0 ? `${(stats.audioMs / stats.synthMs).toFixed(1)}x realtime` : undefined;
+  return { summary: `${seconds(stats.totalMs)} to audio`, rows: [
+    `To audio: ${seconds(stats.totalMs)}`,
+    `Preparation: ${seconds(stats.prepMs)}`,
+    `Synthesis: ${seconds(stats.synthMs)}`,
+    ...(stats.audioMs !== undefined ? [`Audio: ${seconds(stats.audioMs)}`] : []),
+    `Text: ${stats.chars} chars${rate ? ` · ${rate}` : ""}`,
+    ...(realtime ? [`Speed: ${realtime}`] : []),
+  ] };
+};
+/** Plain-language meaning of every Stats figure, shown by the Details dialog next to the current values. */
+export const statsDetails = (stats: NarrationStats | undefined, view: Pick<SidebarView, "lidDevice" | "kokoroDevice"> = {}): string => {
+  const value = (text: string | undefined) => text ?? "no data yet";
+  const rate = stats && stats.synthMs > 0 ? `${Math.round(stats.chars / (stats.synthMs / 1000))} chars/s` : undefined;
+  const realtime = stats?.audioMs && stats.synthMs > 0 ? `${(stats.audioMs / stats.synthMs).toFixed(1)}x realtime` : undefined;
+  const entry = (name: string, current: string | undefined, meaning: string) => `${name}: ${value(current)}\n  ${meaning}`;
+  return [
+    deviceLabel(view) + "\n  Where each model runs. LID detects the language of each fragment; Kokoro generates the voice. Pending means no narration has run yet.",
+    entry("To audio", stats && seconds(stats.totalMs), "Time from the response reaching Open-Vox until playback is requested: Preparation + Synthesis. It excludes the player's own startup."),
+    entry("Preparation", stats && seconds(stats.prepMs), "Cleaning and splitting the text for narration (Markdown, language) plus any wait in the queue."),
+    entry("Synthesis", stats && seconds(stats.synthMs), "Time the voice engine took to generate the audio. The first narration includes loading the model, so it is slower."),
+    entry("Audio", stats?.audioMs !== undefined ? seconds(stats.audioMs) : undefined, "Length of the generated audio, read from the file."),
+    entry("Text", stats && `${stats.chars} chars${rate ? ` · ${rate}` : ""}`, "Characters narrated, and how many were synthesized per second."),
+    entry("Speed", realtime, "Seconds of audio produced per second of synthesis. Above 1x means it generates faster than it plays."),
+    "Figures refer to the latest narration of this session. Repeating cached audio keeps them; nothing is saved to disk.",
+  ].join("\n\n");
+};
 export const sameView = (a: SidebarView, b: SidebarView) =>
   a.paused === b.paused && a.enabled === b.enabled && a.canControl === b.canControl && a.canRepeat === b.canRepeat &&
   a.playbackSpeed === b.playbackSpeed && a.canSpeak === b.canSpeak &&
-  a.lidDevice === b.lidDevice && a.kokoroDevice === b.kokoroDevice &&
+  a.lidDevice === b.lidDevice && a.kokoroDevice === b.kokoroDevice && sameStats(a.stats, b.stats) &&
   a.runtimeProfile === b.runtimeProfile && a.gpuAvailable === b.gpuAvailable && a.gpuReason === b.gpuReason;
 
 /** Compact CPU/GPU control below the device row: confirmed profile only; GPU unavailable mutes CPU. */
@@ -83,7 +118,7 @@ export function createRepeatUi(options: {
     else if (status && status.expires > now() && status.instance === m.instance)
       status = { ...status, paused: m.paused, enabled: m.enabled, playbackSpeed: m.playbackSpeed,
         revision: m.revision, messageID: m.messageID, busy: m.busy,
-        lidDevice: m.lidDevice, kokoroDevice: m.kokoroDevice,
+        lidDevice: m.lidDevice, kokoroDevice: m.kokoroDevice, stats: m.stats,
         runtimeProfile: m.runtimeProfile, gpuAvailable: m.gpuAvailable, gpuReason: m.gpuReason };
     options.onChange();
   });
@@ -103,6 +138,7 @@ export function createRepeatUi(options: {
       playbackSpeed: current ? current.playbackSpeed ?? 1 : undefined,
       ...(current?.enabled !== false && current?.lidDevice ? { lidDevice: current.lidDevice } : {}),
       ...(current?.enabled !== false && current?.kokoroDevice ? { kokoroDevice: current.kokoroDevice } : {}),
+      ...(current?.enabled !== false && current?.stats ? { stats: current.stats } : {}),
       // Profile is shared config, shown even while this instance is Off.
       ...(current?.runtimeProfile ? { runtimeProfile: current.runtimeProfile, gpuAvailable: current.gpuAvailable === true } : {}),
       ...(current?.runtimeProfile && current.gpuReason ? { gpuReason: current.gpuReason } : {}),

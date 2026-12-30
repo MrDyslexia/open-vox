@@ -332,8 +332,13 @@ No-playback acceptance runs and the CPU vs GPU benchmark are maintainer tools: s
 
 ## Sidebar block
 
-`open-vox install` adds a small **open-vox** block to the OpenCode sidebar with
-an instance-local service icon, a runtime chip and four buttons in one row:
+`open-vox install` adds an **Open-Vox** block to the OpenCode sidebar. The whole block
+collapses under its `▾ Open-Vox` title (click the title; the `●` service icon on the
+right is a separate target). Inside: the ES/EN voices, a full-width **Runtime** bar, a
+2×2 grid of buttons (**Pause**, **Voice**, **Speak/Repeat**, playback rate) and a
+collapsible **Stats** section. Whether the block and Stats are open is remembered across
+restarts and sessions in `%LOCALAPPDATA%\open-vox\ui-state.json` (defaults: block open,
+Stats closed); it is presentation only and never touches `config.json`.
 
 - **Service On/Off**: the title icon shows confirmed On (green), Off (red), or
   unconfirmed (neutral and not clickable). Off cancels this instance's work,
@@ -370,7 +375,7 @@ an instance-local service icon, a runtime chip and four buttons in one row:
   request or unfinished response prevents falling back to an older answer.
   Recovery examines at most 100 recent messages, caches discovery for five seconds
   and revalidates clicks; ambiguous, missing or invalid history leaves Speak disabled.
-- **Playback rate**: the second-row button cycles **1.0x → 1.5x → 2.0x → 1.0x**
+- **Playback rate**: the bottom-right button cycles **1.0x → 1.5x → 2.0x → 1.0x**
   from the confirmed instance preference. Unconfirmed state shows **Speed**;
   clicks never advance the label optimistically. It is disabled while Off or
   unconfirmed, but remains available while paused. The rate affects current and
@@ -378,7 +383,7 @@ an instance-local service icon, a runtime chip and four buttons in one row:
   It starts at 1x per instance, survives Off/On and is never written to shared config.
   The label confirms stored preference, not audible application: missing host
   acknowledgment or SoundPlayer fallback can leave playback at its original rate.
-- **Runtime: CPU / GPU** (chip below the `LID: … · Kokoro: …` row): shows the
+- **Runtime: CPU / GPU** (full-width bar above the buttons): shows the
   confirmed shared `runtimeProfile` (**CPU** = `cpu`, **GPU** = `cuda13`; **CPU/GPU**
   while unconfirmed) and clicking it requests the other profile through the same
   control channel as the other buttons. The plugin applies exactly the
@@ -387,9 +392,25 @@ an instance-local service icon, a runtime chip and four buttons in one row:
   [Optional managed CUDA13 profile](#optional-managed-cuda13-profile-windows-cpython-313-amd64)).
   When GPU is not available the chip is muted and a click sends nothing and shows a
   warning toast with the reason (`Kokoro GPU not qualified (<code>): see open-vox doctor`).
+  Switching to GPU first asks for confirmation, because the model is loaded into VRAM on
+  the next narration. Switching to CPU also asks first, then unloads the persistent model
+  immediately (frees VRAM) instead of waiting for the next narration or the idle timeout;
+  a synthesis in flight at that moment is cancelled. The CLI `runtime-profile` command does not unload a
+  running plugin's model.
   An accepted change writes only `runtimeProfile` (like the CLI), is shared by every
   OpenCode instance and the CLI, and applies from the next narration. The label
   changes only after the plugin confirms the new value; it is available while paused or Off.
+- **Stats** (collapsible, closed by default; click to expand): timings of the latest
+  synthesized narration of the session, shown while it plays and dropped when the
+  devices are (settings change, Stop, Off). **To audio** runs from the response reaching
+  the sink to the moment playback is requested (the player's own startup is not
+  included); **Preparation** is plan preparation plus queue wait; **Synthesis** is the
+  engine time (a cold model load is included in the first one); **Audio** is the WAV
+  duration read from its header; **Text** is the narrated characters and chars/s; **Speed**
+  is audio seconds per synthesis second. Repeating cached audio keeps the same figures
+  (nothing is synthesized). Nothing is persisted. The first row of Stats is the model device row
+  (see [Model runtime status](#model-runtime-status)), and the `?` at the right end of the
+  Stats title opens a dialog that explains every figure next to its current value.
 
 Each server plugin instance retains at most one latest manual response and one last
 audio artifact, bound to its session and message. Switching sessions invalidates
@@ -417,7 +438,7 @@ see [Architecture › Sidebar control channel and audio storage](docs/architectu
 
 ### Model runtime status
 
-Below the sidebar title, `LID: CPU · Kokoro: GPU` shows each model's last confirmed
+Inside **Stats**, the first row (`LID: CPU · Kokoro: GPU`) shows each model's last confirmed
 selected runtime for the displayed session. CUDA is labeled **GPU**; absent,
 unused or legacy diagnostics show **Pending**, never an assumed CPU. Direct
 Kokoro synthesis does not use LID, so its LID field stays Pending.

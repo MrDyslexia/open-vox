@@ -179,6 +179,35 @@ describe("kokoro engine", () => {
     expect(children[0]!.requests[0].input).not.toEqual(plan);
     await engine.dispose!();
   });
+  test("split GPU planned speech does not stamp the whole app home (large venvs must not break narration)", async () => {
+    mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
+    const home = mkdtempSync(join(tmpdir(), "opencode", "split-app-home-"));
+    const venv = join(home, "pn-venv", "Lib");
+    mkdirSync(venv, { recursive: true });
+    for (let i = 0; i < 4200; i++) writeFileSync(join(venv, `f${i}.py`), "x");
+    let spawned = 0;
+    const engine = kokoroEngine({ python: "cpu-default", script: "worker.py", modelPath: "model", voicesPath: "voices",
+      appHome: home, voices: { es: "em_alex", en: "af_heart" }, speed: 1, tmpDir: home, unlink() {},
+      narrationRuntime: () => ({ backend: "torch", python: "cpu-lid-python", kokoroPython: "gpu-kokoro-python", lidManifest: "manifest" }),
+      resolvePlanForGpu: async () => ({ resolvedSchemaVersion: 1, synthesisReady: true, diagnostics: [] }),
+      worker: { spawn: (_cmd, args) => {
+        spawned++;
+        const c = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
+          kill(): boolean { queueMicrotask(() => c.emit("close", 0)); return true; } });
+        const identity = { v: 1, owner: args[args.indexOf("--owner") + 1], generation: args[args.indexOf("--generation") + 1] };
+        c.stdin.on("data", raw => { const r = JSON.parse(raw.toString());
+          queueMicrotask(() => c.stdout.write(JSON.stringify({ ...identity, type: "result", request: r.request,
+            code: 0, diagnostics: [] }) + "\n")); });
+        queueMicrotask(() => c.stdout.write(JSON.stringify({ ...identity, type: "ready" }) + "\n"));
+        return c as WorkerChild;
+      } },
+      run: () => { throw Error("unexpected direct runner"); },
+    });
+    try {
+      expect(await engine.synthesizePlan!(createNarrationPlan("Texto de prueba", "es"), join(home, "out.wav")).exited).toBe(0);
+      expect(spawned).toBe(1);
+    } finally { await engine.dispose!(); rmSync(home, { recursive: true, force: true }); }
+  });
   test("retains per-process selected devices for direct and planned helpers without mixing runs", async () => {
     const runner = narrationRunner();
     for (const flags of [[], ["--plan-json"]]) {

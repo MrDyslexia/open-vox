@@ -154,7 +154,11 @@ export function kokoroEngine(config: KokoroConfig): Engine {
     launchArgs.push("--output-root", root);
     const paths = [cmd, config.modelPath, config.voicesPath, config.script,
       ...relevantWorkerAssets(config.script), ...[value("--lid-manifest"), value("--lid-dir")].filter((p): p is string => !!p)];
-    if (args.includes("--plan-json") && splitPython) paths.push(splitPython, splitManifest ?? "", splitDir ?? "", splitHome ?? "");
+    if (args.includes("--plan-json") && splitPython) {
+      paths.push(splitPython, splitManifest ?? "", splitDir ?? "");
+      // Never stamp the whole app home: it holds the multi-thousand-file venvs. Stamp only the LID assets it resolves.
+      if (splitHome && !splitDir) { const torch = narrationPaths(splitHome); paths.push(torch.model, torch.marker); }
+    }
     if (args.includes("--plan-json") && config.appHome && !value("--lid-dir") && !splitPython) {
       const torch = narrationPaths(config.appHome);
       paths.push(torch.model, torch.marker);

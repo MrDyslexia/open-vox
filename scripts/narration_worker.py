@@ -369,6 +369,10 @@ def resolve_plan_cli(argv, source=None, protocol=None):
     try:
         source = source or sys.stdin.buffer
         protocol = protocol or sys.stdout.buffer
+        # Launched with -I, which does not put the script directory on sys.path; sibling helpers live there.
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
         from narration_synthesis import load_plan, validate_envelope
         from narration_resolver import resolve_plan
         raw = source.read(REQUEST_BYTES + 1)
