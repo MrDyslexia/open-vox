@@ -84,8 +84,10 @@ export function install(options: InstallOptions & { tui: boolean }): InstallResu
 
   const configUrl = fileUrl(win32.join(repoRoot, "src", "config.ts"));
   const repeatUrl = fileUrl(win32.join(repoRoot, "src", "repeat-ui.ts"));
+  const uiStateUrl = fileUrl(win32.join(repoRoot, "src", "ui-state.ts"));
   const tuiSource = options.tuiTemplate.split('"../src/config"').join(`"${configUrl}"`)
-    .split('"../src/repeat-ui"').join(`"${repeatUrl}"`);
+    .split('"../src/repeat-ui"').join(`"${repeatUrl}"`)
+    .split('"../src/ui-state"').join(`"${uiStateUrl}"`);
   try {
     const nextJson = updateTuiConfig(fs.read(p.tuiJson), p.tuiFile, true);
     // Validate the config before touching anything else, so a failure leaves no half-installed TUI.

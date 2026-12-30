@@ -505,9 +505,23 @@ an instance-local service icon, a runtime chip and four buttons in one row:
   [Optional managed CUDA13 profile](#optional-managed-cuda13-profile-windows-cpython-313-amd64)).
   When GPU is not available the chip is muted and a click sends nothing and shows a
   warning toast with the reason (`Kokoro GPU not qualified (<code>): see open-vox doctor`).
+  Switching to GPU first asks for confirmation, because the model is loaded into VRAM on
+  the next narration. Switching to CPU also asks first, then unloads the persistent model
+  immediately (frees VRAM) instead of waiting for the next narration or the idle timeout;
+  a synthesis in flight at that moment is cancelled. The CLI `runtime-profile` command does not unload a
+  running plugin's model.
   An accepted change writes only `runtimeProfile` (like the CLI), is shared by every
   OpenCode instance and the CLI, and applies from the next narration. The label
   changes only after the plugin confirms the new value; it is available while paused or Off.
+- **Stats** (collapsible, closed by default; click to expand): timings of the latest
+  synthesized narration of the session, shown while it plays and dropped when the
+  devices are (settings change, Stop, Off). **To audio** runs from the response reaching
+  the sink to the moment playback is requested (the player's own startup is not
+  included); **Preparation** is plan preparation plus queue wait; **Synthesis** is the
+  engine time (a cold model load is included in the first one); **Audio** is the WAV
+  duration read from its header; **Text** is the narrated characters and chars/s; **Speed**
+  is audio seconds per synthesis second. Repeating cached audio keeps the same figures
+  (nothing is synthesized). Nothing is persisted.
 
 Each server plugin instance retains at most one latest manual response and one last
 audio artifact, bound to its session and message. Switching sessions invalidates

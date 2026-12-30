@@ -326,6 +326,8 @@ export function createRuntimeProfileControl(options: {
   gpuStatus: () => GpuQualification;
   write: (profile: RuntimeProfile) => void;
   invalidate?: () => void;
+  /** Runs after the profile actually changed and was persisted (never on a refusal or a no-op). */
+  onApplied?: (profile: RuntimeProfile) => void;
   log?: (message: string) => void;
   ttlMs?: number;
   now?: () => number;
@@ -356,6 +358,7 @@ export function createRuntimeProfileControl(options: {
         return "config.json could not be updated";
       } finally { options.invalidate?.(); }
       options.log?.(`runtime profile set to ${profile}`);
+      try { options.onApplied?.(profile); } catch {}
       return undefined;
     },
   };
@@ -388,6 +391,7 @@ export function createOpenVox(client: Client, directory: string, sink: SpeechSin
     refresh: coordinator.refresh,
     status: () => sink.status?.(), isPaused: pause.isPaused, isEnabled: pause.isEnabled,
     devices: (sessionID) => sink.devices?.(sessionID),
+    stats: (sessionID) => sink.stats?.(sessionID),
     latest: () => {
       const target = coordinator.latest();
       return target && { sessionID: target.selection.sessionID, messageID: target.selection.messageID, busy: target.busy };
@@ -448,7 +452,9 @@ export function withPause(sink: SpeechSink, isPaused: () => boolean, isEnabled: 
   if (sink.resume) wrapped.resume = () => sink.resume!();
   wrapped.status = () => isEnabled() ? sink.status?.() : undefined;
   wrapped.devices = (sessionID) => isEnabled() ? sink.devices?.(sessionID) : undefined;
+  wrapped.stats = (sessionID) => isEnabled() ? sink.stats?.(sessionID) : undefined;
   wrapped.repeat = async (sessionID, revision, expires) => { if (!isPaused() && isEnabled()) await sink.repeat?.(sessionID, revision, expires); };
+  wrapped.release = () => sink.release?.();
   if (sink.stopSession) wrapped.stopSession = (sessionID) => sink.stopSession!(sessionID);
   wrapped.removeSession = (sessionID) => sink.removeSession?.(sessionID);
   wrapped.dispose = async () => { await sink.dispose?.(); };
@@ -611,8 +617,10 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
   logged.repeat = sink.repeat;
   logged.status = sink.status;
   logged.devices = sink.devices;
+  logged.stats = sink.stats;
   logged.stopSession = sink.stopSession;
   logged.removeSession = sink.removeSession;
+  logged.release = sink.release;
   logged.dispose = sink.dispose;
   const traced: Client = envValue(process.env, "LOG") ? {
     session: {
@@ -634,6 +642,8 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
   // Same gate and single-field writer as `open-vox runtime-profile`; requests arrive on the tui.command.execute bus.
   const profile = createRuntimeProfileControl({ config, invalidate: () => config.invalidate(), log,
     gpuStatus: () => inspectGpuRole(appHome(process.env), "kokoro"),
+    // Leaving the old runtime must free its model now (VRAM when leaving GPU), not on the next utterance.
+    onApplied: () => sink.release?.(),
     write: (next) => { writeRuntimeProfile(next, configPath(process.env)); } });
   const hooks = createOpenVox(traced, directory, withPause(logged, isPaused, pause.isEnabled), pause, {
     instance: cache?.instance,

@@ -13,6 +13,21 @@ export function modelDevices(value: unknown): ModelDevices {
   return { ...(isModelDevice(lid) ? { lid } : {}),
     ...(isModelDevice(kokoro) ? { kokoro } : {}) };
 }
+/**
+ * Timings of one narration (milliseconds, rounded). `totalMs` runs from the response reaching the sink to the moment
+ * playback is requested, so it excludes the player's own startup. `prepMs` is plan preparation plus queue wait.
+ */
+export type NarrationStats = { prepMs: number; synthMs: number; totalMs: number; chars: number; audioMs?: number };
+const MAX_MS = 3_600_000, MAX_CHARS = 1_000_000;
+const bounded = (v: unknown, max: number): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= max;
+/** Copy only validated numbers, never a reference owned by the caller. */
+export function narrationStats(value: unknown): NarrationStats | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { prepMs, synthMs, totalMs, chars, audioMs } = value as NarrationStats;
+  if (!bounded(prepMs, MAX_MS) || !bounded(synthMs, MAX_MS) || !bounded(totalMs, MAX_MS) || !bounded(chars, MAX_CHARS)) return undefined;
+  return { prepMs: Math.round(prepMs), synthMs: Math.round(synthMs), totalMs: Math.round(totalMs), chars: Math.round(chars),
+    ...(bounded(audioMs, MAX_MS) ? { audioMs: Math.round(audioMs) } : {}) };
+}
 /** Runtime actions a TUI may request. New actions are added here and nowhere else in the wire format. */
 export const CONTROL_ACTIONS = ["pause", "resume", "disable", "enable", "speed:1", "speed:1.5", "speed:2",
   "profile:cpu", "profile:cuda13"] as const;
@@ -67,6 +82,8 @@ export type ControlMessage = {
   playbackSpeed?: PlaybackSpeed;
   lidDevice?: ModelDevice;
   kokoroDevice?: ModelDevice;
+  /** Latest narration timings for this session; absent until one was measured. */
+  stats?: NarrationStats;
   /** Absent in older status messages: the sidebar profile control stays unconfirmed. */
   runtimeProfile?: RuntimeProfile;
   gpuAvailable?: boolean;
@@ -95,10 +112,11 @@ export function decodeCommand(command: unknown): ControlMessage | undefined {
       if (m.playbackSpeed !== undefined && !isPlaybackSpeed(m.playbackSpeed)) return;
       if (m.lidDevice !== undefined && !isModelDevice(m.lidDevice)) return;
       if (m.kokoroDevice !== undefined && !isModelDevice(m.kokoroDevice)) return;
+      if (m.stats !== undefined && !narrationStats(m.stats)) return;
       if (m.runtimeProfile !== undefined && !isRuntimeProfile(m.runtimeProfile)) return;
       if (m.gpuAvailable !== undefined && typeof m.gpuAvailable !== "boolean") return;
       if (m.gpuReason !== undefined && !reason(m.gpuReason)) return;
-      return { ...m, enabled: m.enabled ?? true, playbackSpeed: m.playbackSpeed ?? 1 };
+      return { ...m, ...(m.stats !== undefined ? { stats: narrationStats(m.stats) } : {}), enabled: m.enabled ?? true, playbackSpeed: m.playbackSpeed ?? 1 };
     }
     if (m.kind === "repeat" && id(m.requestID)) return m;
     if (m.kind === "speak" && id(m.requestID) && id(m.messageID) && m.revision === 0) return m;
@@ -119,6 +137,7 @@ export function createRepeatControl(options: {
   /** Hosts without a runtime rate reader report the compatible 1x default. */
   getPlaybackSpeed?: () => PlaybackSpeed;
   devices?: (sessionID: string) => ModelDevices | undefined;
+  stats?: (sessionID: string) => NarrationStats | undefined;
   /** Runtime profile and CUDA13 availability; hosts without it publish no profile fields. */
   runtime?: () => RuntimeStatus | undefined;
   /** Applies a validated control action to the instance state; failures stay inside the host hook. */
@@ -157,7 +176,10 @@ export function createRepeatControl(options: {
               (!!target && target.messageID === status.messageID));
             const speed: unknown = options.getPlaybackSpeed?.();
             const devices = modelDevices((options.isEnabled?.() ?? true) ? options.devices?.(m.sessionID) : undefined);
+            let stats: NarrationStats | undefined;
+            try { stats = (options.isEnabled?.() ?? true) ? narrationStats(options.stats?.(m.sessionID)) : undefined; } catch {}
             await options.publish(encodeCommand({ kind: "status", challenge: m.challenge, instance,
+              ...(stats ? { stats } : {}),
               sessionID: m.sessionID, revision: matches ? status!.revision : 0,
               messageID: target?.messageID, busy: target?.busy,
               paused: options.isPaused(), enabled: options.isEnabled?.() ?? true,

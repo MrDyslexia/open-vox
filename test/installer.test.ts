@@ -60,6 +60,12 @@ describe("install", () => {
     expect(fs.files.get(TUI_FILE)).toContain('from "file:///C:/repo/agentVoz/src/repeat-ui.ts"');
     expect(fs.files.get(TUI_FILE)).not.toContain('"../src/repeat-ui"');
   });
+  test("rewrites the sidebar state import so the copied TUI resolves it from the repository", () => {
+    const fs = memoryFs();
+    install({ ...base, fs, tui: true, tuiTemplate: TEMPLATE + 'import { s } from "../src/ui-state";' });
+    expect(fs.files.get(TUI_FILE)).toContain('from "file:///C:/repo/agentVoz/src/ui-state.ts"');
+    expect(fs.files.get(TUI_FILE)).not.toContain('"../src/ui-state"');
+  });
   test("writes the server loader pointing at the repository", () => {
     const fs = memoryFs();
     install({ ...base, fs, tui: false });
