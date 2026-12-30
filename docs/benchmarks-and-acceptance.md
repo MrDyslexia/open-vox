@@ -39,8 +39,8 @@ Acceptance checks distinct sequential requests and sessions, one warm generation
 Repeat without inference, interleaved independent instances, owned active
 cancellation, deletion preserving another queued session, restart without replay,
 Off and idle-worker disposal. `--idle-ms 1000` optionally tests expiry with an
-explicit test override (1000–60000 ms); without it the production five-minute
-timeout is covered only by mocked tests, not a five-minute benchmark wait.
+explicit test override (1000–60000 ms); without it the production 45-minute
+timeout is covered only by mocked tests, not a 45-minute benchmark wait.
 
 Counter semantics: `kokoroLoads` counts a successful returned Kokoro/session load;
 `detectorBuilds` counts detector objects, **not** lazy LID loads. `lidLoads` and
@@ -66,7 +66,7 @@ regression and one production-transport CPU acceptance run passed. Its first thr
 different requests took 3010, 784 and 810 ms with one model/tokenizer load per generation;
 two-instance isolation, owned cancellation/restart, Repeat and shutdown also passed.
 These are descriptive timings, not a statistical comparison. GPU acceptance, real
-five-minute idle expiry and memory-release measurements remain pending. Historical failed
+45-minute idle expiry and memory-release measurements remain pending. Historical failed
 reader/native-pipe evidence is preserved in the [task document](../odd/tasks/persistent-narration-worker.md).
 
 ## CPU vs GPU benchmark (maintainers)

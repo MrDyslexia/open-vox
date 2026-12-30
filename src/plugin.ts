@@ -539,6 +539,10 @@ export function liveEngine(
     if (!selected.synthesize) throw new Error("Selected engine cannot generate audio");
     return selected.synthesize(flattenNarrationPlan(plan), plan.defaultLanguage, wav);
   };
+  engine.warmup = (plan, wav) => {
+    const name = wanted();
+    if (name === "auto" || name === "kokoro") return select().warmup?.(plan, wav);
+  };
   engine.speakPlan = plan => {
     const selected = select();
     if (selected.speakPlan) return selected.speakPlan(plan);
@@ -670,7 +674,10 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
       if (result.error || !result.data) throw new Error("Repeat status transport failed");
     },
   }, attention);
+  const warmup = enabled ? setTimeout(() => { void sink.warmup?.(); }, 0) : undefined;
+  warmup?.unref();
   return { ...hooks, dispose: async () => {
+    clearTimeout(warmup);
     try { await hooks.dispose?.(); } finally { await player?.dispose(); }
   } };
 };

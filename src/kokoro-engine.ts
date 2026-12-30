@@ -239,6 +239,7 @@ export function kokoroEngine(config: KokoroConfig): Engine {
   engine.synthesizePlan = (plan, wav) => planned.synthesize!(JSON.stringify(plan), plan.defaultLanguage, wav);
   engine.speakPlan = (plan) => worker ? speak(wav => engine.synthesizePlan!(plan, wav)) : planned(JSON.stringify(plan), plan.defaultLanguage);
   if (worker) { engine.release = () => { lifecycle++; resolver?.release(); worker.release(); };
+    engine.warmup = engine.synthesizePlan;
     engine.dispose = async () => { lifecycle++; await Promise.all([resolver?.dispose(), worker.dispose()]); };
     engine.workerSnapshot = () => worker.snapshot(); }
   return engine;

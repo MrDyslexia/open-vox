@@ -7,6 +7,7 @@ import type { ModelDevices } from "./repeat-control";
 
 export const REQUEST_BYTES = 1024 * 1024;
 export const RESPONSE_BYTES = 8192;
+export const DEFAULT_WORKER_IDLE_MS = 45 * 60_000;
 export const COUNTER_KEYS = ["detectorBuilds", "kokoroCreates", "kokoroLoads", "kokoroRuns", "lidLoads", "lidRuns", "tokenizerLoads"] as const;
 export type WorkerCounters = { readonly [K in typeof COUNTER_KEYS[number]]: number | null };
 export const STARTUP_STAGES = ["imports", "runtime-probe", "detector-build", "kokoro-load"] as const;
@@ -261,7 +262,7 @@ export class NarrationWorker {
     clearTimeout(this.idle);
     const slot = this.slot;
     if (!slot || slot.retiring || this.disposed) return;
-    this.idle = setTimeout(() => this.retire(slot), this.options.idleMs ?? 5 * 60_000);
+    this.idle = setTimeout(() => this.retire(slot), this.options.idleMs ?? DEFAULT_WORKER_IDLE_MS);
     this.idle.unref?.();
   }
 

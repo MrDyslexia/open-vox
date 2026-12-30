@@ -28,6 +28,34 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const item = (id: string, text: string) => ({ sessionID: "s", messageID: id, text });
 
 describe("speech sink", () => {
+  test.each([0, 2])("startup warmup exit %i never plays or promotes and does not race narration", async code => {
+    const h = harness(), discarded: string[] = [], played: string[] = [], errors: unknown[] = [];
+    let serial = 0, audio: { file: string; sessionID: string; revision: number } | undefined;
+    const cache = { candidate: () => `wav-${++serial}`, current: () => audio,
+      promote: (file: string, sessionID: string) => { audio = { file, sessionID, revision: 1 }; return true; },
+      discard: (file: string) => { discarded.push(file); }, hold: () => () => {}, forget() {}, clear() {}, dispose() {} };
+    const engine = Object.assign(() => { throw Error("uncached path"); }, {
+      warmup: () => h.spawn([], "warmup"), synthesizePlan: () => h.spawn([], "speech"),
+    });
+    const sink = createSpeechSink({ cache, engine, onError: error => errors.push(error),
+      player: file => { played.push(file); return { exited: Promise.resolve(0), kill() {} }; } });
+    const warm = sink.warmup!();
+    const first = sink(item("a", "First narration"));
+    expect(h.procs.map(proc => proc.stdin)).toEqual(["warmup"]);
+    expect(sink.status!()).toBeUndefined();
+    h.procs[0]!.finish(code);
+    await warm;
+    expect(discarded).toEqual(["wav-1"]);
+    expect(played).toEqual([]);
+    expect(sink.status!()).toBeUndefined();
+    expect(h.procs.map(proc => proc.stdin)).toEqual(["warmup", "speech"]);
+    h.procs[1]!.finish();
+    await first;
+    expect(played).toEqual(["wav-2"]);
+    expect(errors).toEqual([]);
+    await sink.dispose!();
+  });
+
   test("settings invalidate devices without releasing idle models; Off and disposal release them", async () => {
     let identity = "settings-a", on = true, releases = 0, disposals = 0;
     const engine = Object.assign(() => ({ exited: Promise.resolve(0), kill() {}, devices: () => ({ kokoro: "cpu" as const }) }), {
