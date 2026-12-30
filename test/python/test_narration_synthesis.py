@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 from test_narration_plan import plan_for
 from narration_resolver import resolve_plan
-from narration_synthesis import (BLOCK_PAUSE_SECONDS, STYLE_PROSODY_OFFSET, blend_tone_style, load_plan,
+from narration_synthesis import (BLOCK_PAUSE_SECONDS, CLAUSE_PAUSE_SECONDS, SENTENCE_PAUSE_SECONDS, STYLE_PROSODY_OFFSET,
+                                 blend_tone_style, load_plan, split_for_pauses,
                                  local_lid_directory, prepare_chunks, synthesize_envelope)
 from narration_lid import REVISION
 
@@ -471,6 +472,49 @@ class ToneBlendTests(unittest.TestCase):
                                 lambda t, l: 'a', tone_voice='am_onyx', tone_weight=0.75)
         self.assertEqual(str(caught.exception), 'invalid-speed')
         self.assertEqual(model.reads, [])
+
+class SentencePauseTests(unittest.TestCase):
+    def test_splits_after_sentence_marks_and_long_clauses_with_their_pause(self):
+        text = 'aaaa aaaa aaaa aaaa aaaa. bbbb bbbb bbbb? cccc cccc cccc cccc cccc, dddd dddd dddd dddd dddd.'
+        self.assertEqual(split_for_pauses(text), [
+            ('aaaa aaaa aaaa aaaa aaaa.', SENTENCE_PAUSE_SECONDS),
+            ('bbbb bbbb bbbb?', SENTENCE_PAUSE_SECONDS),
+            ('cccc cccc cccc cccc cccc,', CLAUSE_PAUSE_SECONDS),
+            ('dddd dddd dddd dddd dddd.', 0.0)])
+
+    def test_short_clauses_stay_with_their_sentence_and_marks_without_a_following_space_do_not_split(self):
+        self.assertEqual(split_for_pauses('si, no. ok'), [('si, no.', SENTENCE_PAUSE_SECONDS), ('ok', 0.0)])
+        self.assertEqual(split_for_pauses('a.b c?d'), [('a.b c?d', 0.0)])
+
+    def test_closing_quotes_stay_with_the_sentence_and_inverted_marks_never_split(self):
+        self.assertEqual(split_for_pauses('"hola." adios'), [('"hola."', SENTENCE_PAUSE_SECONDS), ('adios', 0.0)])
+        self.assertEqual(split_for_pauses('¿a? ¡b! c'), [('¿a?', SENTENCE_PAUSE_SECONDS), ('¡b!', SENTENCE_PAUSE_SECONDS), ('c', 0.0)])
+
+    def test_no_marks_blank_and_trailing_mark_yield_one_piece_without_trailing_pause(self):
+        self.assertEqual(split_for_pauses('aaa bbb'), [('aaa bbb', 0.0)])
+        self.assertEqual(split_for_pauses('aaa.'), [('aaa.', 0.0)])
+        self.assertEqual(split_for_pauses('   '), [])
+
+    def test_synthesis_calls_the_model_per_sentence_and_inserts_explicit_silence(self):
+        import numpy as np
+        envelope = resolve_plan(plan_for('local'))
+        chunk = {'phonemes': 'aaaa aaaa aaaa aaaa aaaa. bbbb bbbb bbbb.', 'pauseBefore': 0.0}
+        calls, written = [], []
+        class Model:
+            tokenizer = type('T', (), {'vocab': {}})()
+            def get_voice_style(self, voice): return 'style'
+            def create(self, text, **kwargs):
+                calls.append((text, kwargs))
+                return np.ones(100, dtype=np.float32) * 0.1, 24000
+        with patch('narration_synthesis.prepare_chunks', return_value=[chunk]), \
+                patch('soundfile.write', side_effect=lambda path, data, *a, **k: written.append(data)):
+            result = synthesize_envelope(envelope, Model(), 'em_alex', 1, 'mock-only.wav', lambda t, l: t)
+        self.assertEqual([c[0] for c in calls], ['aaaa aaaa aaaa aaaa aaaa.', 'bbbb bbbb bbbb.'])
+        self.assertTrue(all((k['sentence_pause'], k['clause_pause']) == (0.0, 0.0) for _, k in calls))
+        silence = int(SENTENCE_PAUSE_SECONDS * 24000)
+        self.assertEqual(len(written[0]), 100 + silence + 100)
+        self.assertEqual(float(written[0][100:100 + silence].max()), 0.0)
+        self.assertEqual(result['samples'], 200 + silence)
 
 
 if __name__ == '__main__':
