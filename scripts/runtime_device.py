@@ -34,7 +34,7 @@ def cuda_driver_available(run=subprocess.run):
     )
     try:
         return run([sys.executable, '-B', '-c', code], timeout=2,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

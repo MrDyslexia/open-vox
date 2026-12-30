@@ -30,10 +30,12 @@ export type Engine = ((text: string, language: Language) => SpeechProcess) & {
   dispose?: () => Promise<void>;
   synthesize?: (text: string, language: Language, wav: string) => SpeechProcess;
   synthesizePlan?: (plan: NarrationPlan, wav: string) => SpeechProcess;
+  warmup?: (plan: NarrationPlan, wav: string) => SpeechProcess | undefined;
   speakPlan?: (plan: NarrationPlan) => SpeechProcess;
 };
 export type SpeechSink = ((selection: Selection) => Promise<void>) & {
   stop(): void;
+  warmup?: () => Promise<void>;
   /**
    * Cancels narration that belongs to one session: its queued jobs and, only when it is the active job, the
    * current synthesis or playback. Other sessions keep their place and the cache is not forgotten.
@@ -128,7 +130,7 @@ export function playWav(wav: string, spawn: Spawn = windowsSpawn): SpeechProcess
   return spawn(["-NoProfile", "-NonInteractive", "-Command", script], "");
 }
 
-type Job = { sessionID: string; messageID?: string; plan?: NarrationPlan; revision?: number; expires?: number; receivedAt?: number; done: () => void };
+type Job = { sessionID: string; messageID?: string; plan?: NarrationPlan; warmup?: boolean; revision?: number; expires?: number; receivedAt?: number; done: () => void };
 
 /** Best-effort WAV duration from the RIFF header (fmt byte rate and data size); undefined when unreadable. */
 export function wavDurationMs(file: string): number | undefined {
@@ -290,10 +292,17 @@ export function createSpeechSink(options: SpeechSinkOptions = {}): SpeechSink {
         let release: (() => void) | undefined;
         let snapshot: ModelDevices | undefined;
         let measured: { receivedAt: number; prepMs: number; synthMs: number; chars: number } | undefined;
-        activeSession = job.sessionID;
-        const valid = () => enabled() && !disposed && mine === generation && !paused() && (job.expires === undefined || job.expires > now());
+        activeSession = job.warmup ? undefined : job.sessionID;
+        const valid = () => enabled() && !disposed && mine === generation && (job.warmup || !paused()) && (job.expires === undefined || job.expires > now());
         try {
           if (!valid()) continue;
+          if (job.warmup && cache && job.plan) {
+            candidate = cache.candidate();
+            release = cache.hold(candidate);
+            const proc = engine.warmup?.(job.plan, candidate);
+            if (proc && await run(proc) !== 0 && valid()) diagnostic("warmup-failed");
+            continue; // Never promote the scratch WAV or start the player.
+          }
           if (job.plan !== undefined) { deviceStatus = undefined; statsStatus = undefined; }
           if (cache) {
             if (job.plan !== undefined) {
@@ -343,7 +352,9 @@ export function createSpeechSink(options: SpeechSinkOptions = {}): SpeechSink {
             if (code !== 0 && valid()) report(new Error(`speech process exited with code ${code}`));
           }
         } catch (error) {
-          if (mine === generation) report(error);
+          if (mine === generation) {
+            if (job.warmup) diagnostic("warmup-failed"); else report(error);
+          }
         } finally {
           if (candidate) cache?.discard(candidate);
           release?.();
@@ -383,6 +394,20 @@ export function createSpeechSink(options: SpeechSinkOptions = {}): SpeechSink {
       if (!running) idle = pump();
     });
   }) as SpeechSink;
+
+  sink.warmup = async () => {
+    // Silent preparation is allowed while paused: it makes no sound, and Resume then finds the voice loaded.
+    if (disposed || !enabled() || running || !cache || !engine.warmup) return;
+    try {
+      const lang = typeof options.narrationLanguage === "function" ? options.narrationLanguage() : options.narrationLanguage ?? "es";
+      const plan = createNarrationPlan(lang === "es" ? "Esta frase prepara la voz antes de leer la primera respuesta."
+        : "This sentence prepares the voice before reading the first response.", lang);
+      await new Promise<void>(done => {
+        queue.push({ sessionID: "", plan, warmup: true, done });
+        idle = pump();
+      });
+    } catch { diagnostic("warmup-failed"); }
+  };
 
   /** Cancels the active job. A stopped playback is discarded even when frozen: it is never resumed, and
    *  killing it lets the pump close the file and release the cache hold. */

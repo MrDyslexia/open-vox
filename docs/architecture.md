@@ -27,8 +27,10 @@ talks to the plugin. For usage, see the [README](../README.md).
    error stops the current speech; pausing freezes the playing audio and
    cancels queued and in-flight synthesis (see Pause in the
    [Sidebar block](../README.md#sidebar-block)). The pause flag is
-   held in memory by each plugin instance and changes only through the control
-   channel.
+   held in memory by each plugin instance, changes only through the control
+   channel, and is mirrored with Off/On and the playback rate to
+   `runtime-state.json` (`src/runtime-state.ts`) so a new instance restores the
+   last session's values; instances do not sync live.
 6. `src/player.ts` + `scripts/player.ps1` play the cached audio through one
    persistent `powershell.exe -STA` host (WPF `MediaPlayer`) per plugin
    instance, started on the first narration and stopped when idle. If the host
@@ -39,8 +41,10 @@ talks to the plugin. For usage, see the [README](../README.md).
 
 ## Persistent narration model ownership
 
-The default Kokoro engine starts one private Python worker lazily per plugin instance,
-not per chat session. Sequential requests reuse loaded models/tokenizers over bounded
+The default Kokoro engine starts one private Python worker per plugin instance, not per chat
+session. A silent warm-up synthesis runs in the background when the plugin loads, so the first
+response does not pay the cold start; the warm-up is never promoted to the cache nor played, and
+a narration that arrives during it simply queues behind it. Sequential requests reuse loaded models/tokenizers over bounded
 UTF-8 NDJSON pipes. Plans, text, synthesized results and blended styles are not cached
 between requests. The one-shot `scripts/kokoro_say.py` helper remains available unchanged.
 
@@ -50,7 +54,8 @@ between requests. The one-shot `scripts/kokoro_say.py` helper remains available 
 | Interpreter, backend, asset stamps or output-root changes | Retire the old generation before starting another |
 | Queued session cancellation/deletion | Remove that session's queued jobs; preserve other sessions' queue entries |
 | Active synthesis cancellation or Pause | Kill only this instance's worker; the next admitted request reloads |
-| Off, disposal or five minutes idle | Retire the owned worker, including when no request is active |
+| Off, disposal or 45 minutes idle | Retire the owned workers, including when no request is active |
+| OpenCode exits (even abruptly) | The private stdin pipe closes and each worker exits on EOF |
 | Crash, deadline or protocol fault | Fail without inference replay; wait for child close before releasing output holds |
 
 Other OpenCode instances have independent controllers, pipes and model memory. There

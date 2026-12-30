@@ -7,6 +7,7 @@ import type { ModelDevices } from "./repeat-control";
 
 export const REQUEST_BYTES = 1024 * 1024;
 export const RESPONSE_BYTES = 8192;
+export const DEFAULT_WORKER_IDLE_MS = 45 * 60_000;
 export const COUNTER_KEYS = ["detectorBuilds", "kokoroCreates", "kokoroLoads", "kokoroRuns", "lidLoads", "lidRuns", "tokenizerLoads"] as const;
 export type WorkerCounters = { readonly [K in typeof COUNTER_KEYS[number]]: number | null };
 export const STARTUP_STAGES = ["imports", "runtime-probe", "detector-build", "kokoro-load"] as const;
@@ -20,11 +21,11 @@ export type WorkerSnapshot = Readonly<{ owner: string; generation?: string; pid?
   request?: string; counters: WorkerCounters; milestone?: WorkerMilestone; failure?: WorkerFailure }>;
 const unavailableCounters = (): WorkerCounters => Object.fromEntries(COUNTER_KEYS.map(k => [k, null])) as WorkerCounters;
 export type WorkerChild = EventEmitter & { stdin: Writable; stdout: Readable; pid?: number; kill(signal?: NodeJS.Signals): boolean };
-export type WorkerLaunch = { command: string; args: string[]; identity: string };
+export type WorkerLaunch = { command: string; args: string[]; identity: string; resolveOnly?: boolean };
 export type WorkerPayload = { mode: string; input: unknown; output: string; voice: string; lang: string;
   speed: number; toneVoice: string; toneWeight: number };
 export type WorkerOptions = {
-  spawn?: (command: string, args: string[]) => WorkerChild;
+  spawn?: (command: string, args: string[], resolveOnly?: boolean) => WorkerChild;
   startupMs?: number;
   requestMs?: number;
   idleMs?: number;
@@ -33,17 +34,18 @@ export type WorkerOptions = {
 };
 
 /** Private pipes only. The GPU bootstrap is supplied by the trusted engine, never a request. */
-export function spawnNarrationWorker(command: string, args: string[]): WorkerChild {
+export function spawnNarrationWorker(command: string, args: string[], resolveOnly = false): WorkerChild {
   return spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: {
     ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
     HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", HF_HUB_DISABLE_TELEMETRY: "1",
     HF_HUB_DISABLE_PROGRESS_BARS: "1", DO_NOT_TRACK: "1", HF_HUB_DISABLE_IMPLICIT_TOKEN: "1",
     HF_TOKEN: "", HUGGING_FACE_HUB_TOKEN: "", PYTHONNOUSERSITE: "1",
+    ...(resolveOnly ? { CUDA_VISIBLE_DEVICES: "" } : {}),
   } }) as WorkerChild;
 }
 
 type Pending = { id: string; frame: string; sent: boolean; stats?: boolean; progress?: number; finish(code: number): void;
-  slot?: Slot; diagnostics?: string[]; reply: boolean; timer?: ReturnType<typeof setTimeout> };
+  slot?: Slot; diagnostics?: string[]; resolution?: unknown; reply: boolean; timer?: ReturnType<typeof setTimeout> };
 type Slot = { child: WorkerChild; launch: WorkerLaunch; generation: string; ready: boolean; retiring: boolean;
   counters: WorkerCounters; request?: string; milestone: WorkerMilestone; progress: number; failure?: WorkerFailure;
   closed: Promise<void>; close(): void; startup?: ReturnType<typeof setTimeout>; shutdown?: ReturnType<typeof setTimeout> };
@@ -79,9 +81,10 @@ export class NarrationWorker {
       milestone: s?.milestone, failure: s?.failure };
   }
 
-  request(launch: WorkerLaunch, payload: WorkerPayload): SpeechProcess {
+  request(launch: WorkerLaunch, payload: WorkerPayload): SpeechProcess & { takeResolution?(): unknown } {
     if (this.disposed || this.pending) return { exited: Promise.resolve(2), kill() {} };
     let devices: ModelDevices | undefined;
+    let resolution: unknown;
     let killed = false;
     let resolve!: (code: number) => void;
     const exited = new Promise<number>(done => { resolve = done; });
@@ -91,8 +94,10 @@ export class NarrationWorker {
       clearTimeout(p.timer); this.pending = undefined;
       if (code === 0 && !killed && p.diagnostics) {
         devices = diagnosticsDevices(p.diagnostics);
+        resolution = p.resolution;
         for (const c of p.diagnostics) { try { this.options.onDiagnostic?.(c); } catch {} }
       }
+      p.resolution = undefined;
       resolve(code); this.armIdle();
     } };
     this.pending = p;
@@ -107,8 +112,9 @@ export class NarrationWorker {
       if (this.slot) this.retire(this.slot, "admission-error"); else p.finish(2);
     });
     return { exited, devices: () => !killed && devices ? { ...devices } : undefined,
+      ...(launch.resolveOnly ? { takeResolution: () => { const value = resolution; resolution = undefined; return value; } } : {}),
       kill: () => {
-        killed = true; devices = undefined;
+        killed = true; devices = undefined; resolution = undefined;
         if (this.pending !== p) return; // A completed handle never cancels a later request.
         if (p.slot) this.retire(p.slot); else p.finish(1);
       } };
@@ -132,7 +138,7 @@ export class NarrationWorker {
   private start(launch: WorkerLaunch): Slot {
     const generation = randomUUID();
     const child = (this.options.spawn ?? spawnNarrationWorker)(launch.command,
-      [...launch.args, "--owner", this.owner, "--generation", generation]);
+      [...launch.args, "--owner", this.owner, "--generation", generation], launch.resolveOnly);
     let close!: () => void;
     const closed = new Promise<void>(done => { close = done; });
     const slot: Slot = { child, launch, generation, ready: false, retiring: false, closed, close,
@@ -147,7 +153,7 @@ export class NarrationWorker {
       while (offset < chunk.length) {
         const end = chunk.indexOf(10, offset);
         const part = chunk.subarray(offset, end < 0 ? chunk.length : end);
-        if (bytes.length + part.length > RESPONSE_BYTES) { this.retire(slot, "protocol-rejection"); return; }
+        if (bytes.length + part.length > (launch.resolveOnly ? REQUEST_BYTES : RESPONSE_BYTES)) { this.retire(slot, "protocol-rejection"); return; }
         bytes = Buffer.concat([bytes, part]);
         if (end < 0) break;
         try { this.receive(slot, new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
@@ -190,10 +196,11 @@ export class NarrationWorker {
     const expected = v.type === "ready" ? ["generation", "owner", "type", "v"]
       : v.type === "progress" ? ["generation", "owner", "request", "stage", "type", "v"]
       : v.type === "stats" ? [...COUNTER_KEYS, "generation", "owner", "request", "type", "v"].sort()
-      : ["code", "diagnostics", "generation", "owner", "request", "type", "v"];
+      : ["code", "diagnostics", "generation", "owner", "request",
+        ...(slot.launch.resolveOnly && v.code === 0 ? ["resolution"] : []), "type", "v"];
     // All accepted values are flat, allowlisted strings/numbers/arrays of codes. Comparing lexical keys
     // also rejects duplicate/escaped keys, which JSON.parse alone would silently overwrite.
-    const keys = [...text.matchAll(/"([^"\\]*)"\s*:/g)].map(m => m[1]!).sort();
+    const keys = [...text.matchAll(/"((?:[^"\\]|\\.)*)"\s*(:)?/g)].filter(m => m[2]).map(m => m[1]!).sort();
     if (Object.keys(v).sort().join() !== expected.join() || keys.join() !== expected.join()) throw Error();
     if (v.type === "ready") {
       if (slot.ready) throw Error();
@@ -230,6 +237,12 @@ export class NarrationWorker {
       || v.diagnostics.length > 32 || new Set(v.diagnostics).size !== v.diagnostics.length
       || !v.diagnostics.every((c: unknown) => typeof c === "string" && /^[a-z][a-z0-9-]{0,79}$/.test(c))
       || (v.code !== 0 && v.diagnostics.length)) throw Error();
+    if (slot.launch.resolveOnly && v.code === 0) {
+      if (typeof v.resolution !== "string") throw Error();
+      const resolution = JSON.parse(v.resolution);
+      if (resolution?.resolvedSchemaVersion !== 1 || resolution.synthesisReady !== true) throw Error();
+      p.resolution = resolution;
+    }
     p.reply = true; p.diagnostics = v.diagnostics;
     if (v.code !== 0) slot.failure ??= "worker-result";
     // Reject a duplicate/malformed frame in the same event turn before allowing cache promotion.
@@ -249,12 +262,17 @@ export class NarrationWorker {
     clearTimeout(this.idle);
     const slot = this.slot;
     if (!slot || slot.retiring || this.disposed) return;
-    this.idle = setTimeout(() => this.retire(slot), this.options.idleMs ?? 5 * 60_000);
+    this.idle = setTimeout(() => this.retire(slot), this.options.idleMs ?? DEFAULT_WORKER_IDLE_MS);
     this.idle.unref?.();
   }
 
   /** Retire this instance's child, including an idle child; future admission can start a new one. */
-  release(): void { if (this.slot) this.retire(this.slot); }
+  release(): void {
+    const pending = this.pending;
+    // Admission waiting for a retired generation has no writer to wait for.
+    if (pending && !pending.slot) pending.finish(1);
+    if (this.slot && !this.slot.retiring) this.retire(this.slot);
+  }
 
   async dispose(): Promise<void> {
     this.disposed = true;

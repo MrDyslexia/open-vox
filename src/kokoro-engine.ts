@@ -42,8 +42,8 @@ export type KokoroConfig = KokoroPaths & {
   unlink: (file: string) => void;
   /** Production enables private persistent transport. Omit only for legacy one-shot Runner callers. */
   worker?: WorkerOptions;
-  /** Optional isolated resolver seam; production uses the one-shot CPU subprocess. */
-  resolvePlanForGpu?: typeof resolvePlanInCpu;
+  /** Optional isolated resolver seam; production owns a persistent CPU worker. */
+  resolvePlanForGpu?: (command: string, args: string[], input: string, signal: AbortSignal) => Promise<unknown>;
   /** Optional read-only asset identity injection for deterministic tests. */
   workerIdentity?: (paths: string[]) => string;
   /** Requested backend/profile, including a selection that currently falls back to the same CPU tuple. */
@@ -52,62 +52,6 @@ export type KokoroConfig = KokoroPaths & {
 
 export type KokoroSettings = Pick<KokoroPaths, "voices" | "speed" | "toneVoice" | "toneWeight">;
 export const DEFAULT_KOKORO_VOICES: Record<Language, string> = DEFAULT_CONFIG.voices;
-
-const RESOLVED_PLAN_BYTES = 1024 * 1024;
-
-/** Resolve one plan in its isolated CPU LID interpreter; only the validated bounded envelope crosses to Kokoro. */
-function resolvePlanInCpu(
-  command: string,
-  args: string[],
-  input: string,
-  signal: AbortSignal,
-  onSpawn: (child: ReturnType<typeof spawn>) => void,
-): Promise<any> {
-  if (Buffer.byteLength(input, "utf8") > RESOLVED_PLAN_BYTES || signal.aborted) return Promise.reject(new Error("plan-resolution-cancelled"));
-  return new Promise((resolvePlan, reject) => {
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: {
-        ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
-        HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", HF_HUB_DISABLE_TELEMETRY: "1",
-        HF_HUB_DISABLE_PROGRESS_BARS: "1", DO_NOT_TRACK: "1", HF_HUB_DISABLE_IMPLICIT_TOKEN: "1",
-        HF_TOKEN: "", HUGGING_FACE_HUB_TOKEN: "", PYTHONNOUSERSITE: "1", CUDA_VISIBLE_DEVICES: "",
-      } });
-    } catch { reject(new Error("plan-resolution-start-failed")); return; }
-    onSpawn(child);
-    if (!child.stdin || !child.stdout) { child.kill(); reject(new Error("plan-resolution-start-failed")); return; }
-    const chunks: Buffer[] = [];
-    let bytes = 0, overflow = false, settled = false;
-    const timer = setTimeout(() => { overflow = true; child.kill(); }, 120_000);
-    const finish = (error?: Error, value?: any) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
-      if (error) reject(error); else resolvePlan(value);
-    };
-    const abort = () => { child.kill(); finish(new Error("plan-resolution-cancelled")); };
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) { abort(); return; }
-    child.stdout.on("data", (chunk: Buffer) => {
-      bytes += chunk.length;
-      if (bytes > RESOLVED_PLAN_BYTES) { overflow = true; child.kill(); return; }
-      chunks.push(Buffer.from(chunk));
-    });
-    child.once("error", () => finish(new Error("plan-resolution-start-failed")));
-    child.once("close", code => {
-      if (overflow) { finish(new Error("plan-resolution-too-large")); return; }
-      if (code !== 0) { finish(new Error("plan-resolution-failed")); return; }
-      try {
-        const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (!value || typeof value !== "object" || value.resolvedSchemaVersion !== 1 || value.synthesisReady !== true) throw Error();
-        finish(undefined, value);
-      } catch { finish(new Error("plan-resolution-invalid")); }
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(input.endsWith("\n") ? input : `${input}\n`, "utf8");
-  });
-}
 
 /** Locates the Kokoro venv, model and voices under `root`; undefined when anything is missing. */
 export function resolveKokoro(
@@ -132,6 +76,8 @@ export function resolveKokoro(
 
 export function kokoroEngine(config: KokoroConfig): Engine {
   const worker = config.worker ? new NarrationWorker(config.worker) : undefined;
+  const resolver = config.worker && !config.resolvePlanForGpu ? new NarrationWorker({ ...config.worker, onDiagnostic: undefined }) : undefined;
+  let lifecycle = 0;
   const run: Runner = worker ? (cmd, args, input) => {
     if (cmd === "powershell.exe") return config.run(cmd, args, input);
     const value = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
@@ -177,22 +123,36 @@ export function kokoroEngine(config: KokoroConfig): Engine {
       output: resolve(wav), voice: value("--voice")!, lang: value("--lang")!, speed: Number(value("--speed")),
       toneVoice: value("--tone-voice") ?? "", toneWeight: Number(value("--tone-weight") ?? 0),
     };
-    if (!splitPython || request.mode !== "plan") return worker.request(launch, request);
+    if (!splitPython || request.mode !== "plan") {
+      resolver?.release();
+      return worker.request(launch, request);
+    }
 
-    const resolverArgs = ["-I", "-B", "-X", "utf8", config.script, "--resolve-plan",
+    const resolverArgs = ["-I", "-B", "-X", "utf8", config.script, resolver ? "--resolve-worker" : "--resolve-plan",
       "--lid-backend", splitBackend ?? "torch", "--lid-manifest", splitManifest ?? ""];
     if (splitHome) resolverArgs.push("--app-home", splitHome);
     if (splitDir) resolverArgs.push("--lid-dir", splitDir);
     const controller = new AbortController();
-    let resolverChild: ReturnType<typeof spawn> | undefined;
     let active: SpeechProcess | undefined;
-    let resolved: any;
+    let resolving: ReturnType<NarrationWorker["request"]> | undefined;
+    let lid: ModelDevices["lid"];
     let killed = false;
+    const admitted = lifecycle;
     const exited = (async () => {
       try {
-        resolved = await (config.resolvePlanForGpu ?? resolvePlanInCpu)(splitPython, resolverArgs, input ?? "", controller.signal,
-          child => { resolverChild = child; });
-        if (killed) return 1;
+        let resolved: unknown;
+        if (resolver) {
+          resolving = resolver.request({ command: splitPython, args: resolverArgs, identity, resolveOnly: true }, { ...request, output: "" });
+          const code = await resolving.exited;
+          if (code !== 0) return code;
+          resolved = resolving.takeResolution?.();
+          lid = resolving.devices?.()?.lid;
+        } else {
+          resolved = await config.resolvePlanForGpu!(splitPython, resolverArgs, input ?? "", controller.signal);
+          lid = "cpu";
+        }
+        if (killed || admitted !== lifecycle) return 1;
+        if (!resolved) return 2;
         active = worker.request(launch, { ...request, mode: "resolved", input: resolved });
         return await active.exited;
       } catch {
@@ -203,9 +163,9 @@ export function kokoroEngine(config: KokoroConfig): Engine {
       exited,
       devices: () => {
         const current = active?.devices?.();
-        return resolved && current ? { lid: "cpu", ...current } : current;
+        return !killed && current ? { ...current, ...(lid ? { lid } : {}) } : undefined;
       },
-      kill: () => { killed = true; controller.abort(); resolverChild?.kill(); active?.kill(); },
+      kill: () => { killed = true; controller.abort(); resolving?.kill(); active?.kill(); },
     };
   } : config.run;
   const make = (plan: boolean) => wavEngine({
@@ -278,7 +238,9 @@ export function kokoroEngine(config: KokoroConfig): Engine {
     speak(wav => direct.synthesize!(text, language, wav)), { synthesize: direct.synthesize }) : direct;
   engine.synthesizePlan = (plan, wav) => planned.synthesize!(JSON.stringify(plan), plan.defaultLanguage, wav);
   engine.speakPlan = (plan) => worker ? speak(wav => engine.synthesizePlan!(plan, wav)) : planned(JSON.stringify(plan), plan.defaultLanguage);
-  if (worker) { engine.release = () => worker.release(); engine.dispose = () => worker.dispose();
+  if (worker) { engine.release = () => { lifecycle++; resolver?.release(); worker.release(); };
+    engine.warmup = engine.synthesizePlan;
+    engine.dispose = async () => { lifecycle++; await Promise.all([resolver?.dispose(), worker.dispose()]); };
     engine.workerSnapshot = () => worker.snapshot(); }
   return engine;
 }

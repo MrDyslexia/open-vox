@@ -39,8 +39,8 @@ Acceptance checks distinct sequential requests and sessions, one warm generation
 Repeat without inference, interleaved independent instances, owned active
 cancellation, deletion preserving another queued session, restart without replay,
 Off and idle-worker disposal. `--idle-ms 1000` optionally tests expiry with an
-explicit test override (1000–60000 ms); without it the production five-minute
-timeout is covered only by mocked tests, not a five-minute benchmark wait.
+explicit test override (1000–60000 ms); without it the production 45-minute
+timeout is covered only by mocked tests, not a 45-minute benchmark wait.
 
 Counter semantics: `kokoroLoads` counts a successful returned Kokoro/session load;
 `detectorBuilds` counts detector objects, **not** lazy LID loads. `lidLoads` and
@@ -66,10 +66,36 @@ regression and one production-transport CPU acceptance run passed. Its first thr
 different requests took 3010, 784 and 810 ms with one model/tokenizer load per generation;
 two-instance isolation, owned cancellation/restart, Repeat and shutdown also passed.
 These are descriptive timings, not a statistical comparison. GPU acceptance, real
-five-minute idle expiry and memory-release measurements remain pending. Historical failed
+45-minute idle expiry and memory-release measurements remain pending. Historical failed
 reader/native-pipe evidence is preserved in the [task document](../odd/tasks/persistent-narration-worker.md).
 
 ## CPU vs GPU benchmark (maintainers)
+
+For the current runtime, `tools/bench_latency.ts` measures five synthetic Spanish
+texts of 100, 300, 600, 900 and 1200 characters, three times each. Run each
+profile separately, with a fresh direct child of the approved scratch root:
+
+```powershell
+bun tools/bench_latency.ts --profile cpu --requests 3 --no-playback --out C:\Users\pc\AppData\Local\Temp\opencode\latency-cpu-run1
+bun tools/bench_latency.ts --profile cuda13 --requests 3 --no-playback --out C:\Users\pc\AppData\Local\Temp\opencode\latency-gpu-run1
+```
+
+The first result includes worker startup; all others reuse the same worker and
+are not independent cold runs. Each result records the actual model devices and
+`requestedDeviceUsed`: a CUDA profile that falls back to CPU must not be reported
+as a GPU measurement. The tool exercises the real queue and WAV cache but does
+not play audio, measure interface latency, or prove GPU placement of every node.
+It uses the configured runtime selector with ONNX requested and its normal fallback;
+it does not change settings. Each run writes a summary under its output directory.
+`planMs` measures plan creation; `sinkStats` reports preparation plus queue,
+synthesis and time to playback request. `sampledMilestones` polls existing worker
+state roughly every 2 ms and `sampledIntervals` subtracts consecutive observed
+milestones. Sampling can miss or delay milestones; an interval spanning omitted
+stages combines their costs. The split CPU resolver runs before the GPU worker
+receives a request, so that delay also includes host and transport work. The
+synthesis interval combines phonemization, model calls, WAV writing and response
+handling; it does not measure those stages individually. No physical playback or
+end-to-end UI latency is measured.
 
 `tools/bench_runtime.py` times each narration step (start-up, LID load and inference, Kokoro load, phonemization,
 inference, WAV write) per profile with explicit interpreters, cold per process and warm in process, using synthetic text

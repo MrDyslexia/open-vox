@@ -346,8 +346,9 @@ Stats closed); it is presentation only and never touches `config.json`.
   unconfirmed (neutral and not clickable). Off cancels this instance's work,
   clears Pause without resuming and deletes retained WAV audio after holds release.
   On permits new narration only; it restores neither discarded audio nor position.
-  Pause/Speak/Repeat are unavailable while Off; Voice remains available. State is held
-  in memory, not shared config. A statically unavailable instance cannot be enabled.
+  Pause/Speak/Repeat are unavailable while Off; Voice remains available. The state is
+  remembered with Pause and the playback rate (see below), not in shared config. A
+  statically unavailable instance cannot be enabled.
   Playback-rate preference is separate from this service control and synthesis speed.
 
 - **Pause / Resume**: freezes the narration that is playing (same audio, same
@@ -359,9 +360,9 @@ Stats closed); it is presentation only and never touches `config.json`.
   only**. A narration that is still being synthesized has no audio to hold yet, so
   it is cancelled. If the player cannot pause (the one-shot fallback player, or a
   player that does not answer), Pause stops that narration instead and Resume has
-  nothing to continue. The state lives in memory (it resets when OpenCode restarts)
-  and the button shows the state the plugin confirmed, so it is disabled until the
-  plugin has answered.
+  nothing to continue. A new OpenCode instance starts in the Pause state of the last
+  session that changed it (see **Remembered controls**). The button shows the state
+  the plugin confirmed, so it is disabled until the plugin has answered.
 - **Voice**: opens a list of voices; picking one changes the voice for that
   language immediately.
 - **Speak / Repeat**: **Speak** generates and plays the latest eligible
@@ -382,9 +383,17 @@ Stats closed); it is presentation only and never touches `config.json`.
   clicks never advance the label optimistically. It is disabled while Off or
   unconfirmed, but remains available while paused. The rate affects current and
   later playback, including Repeat, without rebuilding PN plans or WAV audio.
-  It starts at 1x per instance, survives Off/On and is never written to shared config.
+  A new instance starts at the rate of the last session that changed it (1x the
+  first time); it survives Off/On and is never written to `config.json`.
   The label confirms stored preference, not audible application: missing host
   acknowledgment or SoundPlayer fallback can leave playback at its original rate.
+- **Remembered controls**: Pause, service On/Off and the playback rate are saved to
+  `%LOCALAPPDATA%\open-vox\runtime-state.json` each time one changes, and a new
+  OpenCode instance starts from them, so a restart keeps what you last chose. The
+  last session to change a control wins; each change only overwrites its own field.
+  Already-open instances keep their own state and are not updated live. Restoring
+  never replays audio, and the voice still warms up in the background while paused.
+  Delete the file to return to the defaults (running, not paused, 1x).
 - **Runtime: CPU / GPU** (full-width bar above the buttons): shows the
   confirmed shared `runtimeProfile` (**CPU** = `cpu`, **GPU** = `cuda13`; **CPU/GPU**
   while unconfirmed) and clicking it requests the other profile through the same

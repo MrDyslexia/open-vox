@@ -7,7 +7,7 @@ export type EngineName = "auto" | "kokoro" | "piper" | "sapi";
 /** Contextual language-detector backend. `torch` is the default; `onnx` is explicit opt-in. */
 export type NarrationBackend = "torch" | "onnx";
 export type RuntimeProfile = "cpu" | "cuda13";
-/** Shared persisted defaults only. Runtime controls such as pause live in memory, per plugin instance. */
+/** Shared persisted defaults only. Pause, Off/On and playback rate live in `runtime-state.json` (runtime-state.ts). */
 export type Config = {
   narrationLanguage: Language;
   voices: Record<Language, string>;

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { COUNTER_KEYS, STARTUP_STAGES, REQUEST_STAGES, NarrationWorker, type WorkerChild, type WorkerLaunch, type WorkerOptions, type WorkerCounters } from "../src/narration-worker";
+import { DEFAULT_WORKER_IDLE_MS, COUNTER_KEYS, STARTUP_STAGES, REQUEST_STAGES, NarrationWorker, type WorkerChild, type WorkerLaunch, type WorkerOptions, type WorkerCounters } from "../src/narration-worker";
 import { createSpeechSink } from "../src/speech-sink";
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -252,4 +252,38 @@ test("sink retains a cancelled candidate until child close, preserves B, and Rep
   expect(audio?.sessionID).toBe("B");
   await sink.repeat!("B", 1); expect(cb.requests).toHaveLength(1); expect(h.children).toHaveLength(2);
   const done = sink.dispose!(); cb.close(); await done;
+});
+test("release cancels resolver admission waiting for a retired child", async () => {
+  const { worker, children } = harness();
+  const resolverLaunch = { ...launch, resolveOnly: true };
+  const plan = { ...payload, mode: "plan", input: {}, output: "" };
+  const first = worker.request(resolverLaunch, plan);
+  const old = children[0]!;
+  old.ready();
+  old.result({ resolution: JSON.stringify({ resolvedSchemaVersion: 1, synthesisReady: true }) });
+  expect(await first.exited).toBe(0);
+  worker.release();
+  const waiting = worker.request(resolverLaunch, plan);
+  worker.release();
+  old.close();
+  try {
+    await tick();
+    expect(children).toHaveLength(1);
+    expect(await waiting.exited).toBe(1);
+  } finally {
+    const disposed = worker.dispose();
+    for (const child of children.slice(1)) child.close();
+    await disposed;
+  }
+});
+
+test("a worker with no explicit override stays resident for 45 minutes of inactivity", async () => {
+  const delays: number[] = [], original = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => { delays.push(ms ?? 0); return original(fn, ms, ...rest); }) as typeof setTimeout;
+  try {
+    const h = harness(); const p = h.worker.request(launch, payload); await tick();
+    const c = h.children[0]!; c.ready(); await tick(); c.result(); expect(await p.exited).toBe(0);
+    expect(delays).toContain(DEFAULT_WORKER_IDLE_MS); expect(DEFAULT_WORKER_IDLE_MS).toBe(45 * 60_000);
+    const done = h.worker.dispose(); c.close(); await done;
+  } finally { globalThis.setTimeout = original; }
 });

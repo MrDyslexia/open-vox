@@ -14,6 +14,7 @@ import { createRepeatControl, isPlaybackSpeed, profileOfAction, speedOfAction, t
   type RuntimeProfile, type RuntimeStatus } from "./repeat-control";
 import { flattenNarrationPlan } from "./narration-plan";
 import { createAttention, windowsChime, type Attention } from "./attention";
+import { readRuntimeState, runtimeStatePath, writeRuntimeState, type RuntimeState } from "./runtime-state";
 
 type Result<T> = { data?: T; error?: unknown };
 export type Client = {
@@ -263,7 +264,7 @@ export function createCoordinator(client: Client, directory: string, sink: Sink 
 }
 
 
-/** Instance-local pause/service state; never persisted to config.json. */
+/** Pause/service state of one plugin instance. It is restored from and mirrored to `runtime-state.json` (last writer wins), never `config.json`. */
 export type PauseState = {
   isPaused: () => boolean;
   setPaused: (paused: boolean) => void;
@@ -283,28 +284,39 @@ export type PauseState = {
  * The preference is stored before its callback and is not proof of audible application.
  */
 export function createPauseState(onPause: () => void, onResume?: () => void,
-  service: { onDisable?: () => void; capable?: boolean; onPlaybackSpeed?: (speed: PlaybackSpeed) => void } = {}): PauseState {
-  let paused = false, enabled = service.capable !== false, speed: PlaybackSpeed = 1;
+  service: { onDisable?: () => void; capable?: boolean; onPlaybackSpeed?: (speed: PlaybackSpeed) => void;
+    /** Starting values; restoring them fires no edge callback and writes nothing. Ignored on an incapable host. */
+    initial?: Partial<RuntimeState>;
+    /** Receives exactly the fields each accepted change altered. A failing store never changes the state. */
+    onChange?: (patch: Partial<RuntimeState>) => void } = {}): PauseState {
+  const restored = service.capable === false ? undefined : service.initial;
+  let enabled = service.capable !== false && restored?.enabled !== false;
+  let paused = enabled && restored?.paused === true;
+  let speed: PlaybackSpeed = isPlaybackSpeed(restored?.playbackSpeed) ? restored.playbackSpeed : 1;
+  const changed = (patch: Partial<RuntimeState>) => { try { service.onChange?.(patch); } catch {} };
   return {
     isPaused: () => paused,
     setPaused(next) {
       // Runtime Off has nothing to pause; unsupported hosts retain legacy pause behavior.
       if (next === paused || (next && !enabled && service.capable !== false)) return;
       paused = next;
+      changed({ paused: next });
       try { (next ? onPause : onResume)?.(); } catch {}
     },
     isEnabled: () => enabled,
     setEnabled(next) {
       if (next === enabled || service.capable === false) return;
       enabled = next;
-      if (next) return; // On permits future work; it never resumes discarded audio.
+      if (next) { changed({ enabled: true }); return; } // On permits future work; it never resumes discarded audio.
       paused = false;
+      changed({ enabled: false, paused: false });
       try { service.onDisable?.(); } catch {}
     },
     getPlaybackSpeed: () => speed,
     setPlaybackSpeed(next) {
       if (!enabled || next === speed || !isPlaybackSpeed(next)) return;
       speed = next;
+      changed({ playbackSpeed: next });
       try { service.onPlaybackSpeed?.(next); } catch {}
     },
   };
@@ -539,6 +551,10 @@ export function liveEngine(
     if (!selected.synthesize) throw new Error("Selected engine cannot generate audio");
     return selected.synthesize(flattenNarrationPlan(plan), plan.defaultLanguage, wav);
   };
+  engine.warmup = (plan, wav) => {
+    const name = wanted();
+    if (name === "auto" || name === "kokoro") return select().warmup?.(plan, wav);
+  };
   engine.speakPlan = plan => {
     const selected = select();
     if (selected.speakPlan) return selected.speakPlan(plan);
@@ -610,12 +626,18 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
   }
   // Capability is settled before state creation. Off flags precede owned cancellation/cache invalidation.
   // Rates affect only the persistent player's retained WAV, never PN preparation or synthesis settings.
+  // Pause, Off/On and playback rate follow the last session that changed them (see runtime-state.ts).
+  const statePath = runtimeStatePath(process.env);
+  const saved = enabled ? readRuntimeState(statePath) : undefined;
   const pause = createPauseState(() => pauseSink(sink), () => sink.resume?.(),
-    { capable: enabled, onDisable: () => disableService(sink, cache),
+    { capable: enabled, initial: saved, onChange: enabled ? patch => { writeRuntimeState(patch, statePath); } : undefined,
+      onDisable: () => disableService(sink, cache),
       onPlaybackSpeed: speed => { void player?.setRate(speed).catch(() => {}); } });
   const isPaused = pause.isPaused;
   // One persistent player host per plugin instance; it starts lazily on the first cached playback.
   const player = cache ? createPlayer({ log: (message) => log(message) }) : undefined;
+  // Restored rate: stored now, applied by the player when its host starts lazily on the first playback.
+  if (saved && saved.playbackSpeed !== 1) void player?.setRate(saved.playbackSpeed).catch(() => {});
   const sink = createLiveSink(process.env, config, log, enabled, cache && player
     ? { cache, isPaused, isEnabled: pause.isEnabled, player: (wav) => player.play(wav), playbackTimeoutMs: PLAYBACK_BACKSTOP_MS }
     : undefined);
@@ -670,7 +692,10 @@ export const OpenVoxPlugin: Plugin = async ({ client, directory }) => {
       if (result.error || !result.data) throw new Error("Repeat status transport failed");
     },
   }, attention);
+  const warmup = enabled ? setTimeout(() => { void sink.warmup?.(); }, 0) : undefined;
+  warmup?.unref();
   return { ...hooks, dispose: async () => {
+    clearTimeout(warmup);
     try { await hooks.dispose?.(); } finally { await player?.dispose(); }
   } };
 };

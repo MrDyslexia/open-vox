@@ -236,21 +236,49 @@ class Models:
         return sorted(codes)
 
 
+class ResolverModels:
+    """Keep only the detector and its lazily loaded model between requests."""
+    def __init__(self, args, progress, sdk):
+        build_detector, _, probe_runtime = sdk
+        progress('runtime-probe')
+        candidate = probe_runtime(include_torch=args.lid_backend == 'torch' and bool(args.app_home))
+        progress('detector-build')
+        self.detector = build_detector(args.lid_backend, args.lid_dir, args.app_home, args.lid_manifest, candidate)
+        self.counters = dict(detectorBuilds=int(self.detector is not None), kokoroLoads=0,
+                             lidLoads=None, tokenizerLoads=None, kokoroCreates=None,
+                             kokoroRuns=None, lidRuns=None)
+
+    def resolve(self, value):
+        from narration_resolver import resolve_plan
+        from narration_synthesis import load_plan, validate_envelope
+        plan = load_plan(io.StringIO(json.dumps(value, ensure_ascii=False)))
+        return validate_envelope(resolve_plan(plan, self.detector))
+
+
 def process_request(models, value, args, progress=no_progress):
     """All text, plans, voice styles and outputs die with this function's frame."""
     request = validate_request(value, args.owner, args.generation)
-    with candidate_file(request['output'], args.output_root) as stream:
-        codes = models.synthesize(request, stream, progress)
+    result = {'v': 1, 'owner': args.owner, 'generation': args.generation, 'type': 'result',
+              'request': request['request'], 'code': 0}
+    if getattr(args, 'resolve_worker', False):
+        if request['mode'] != 'plan':
+            raise ValueError('invalid-resolver-mode')
+        progress('lid-resolve')
+        resolved = models.resolve(request['input'])
+        result['resolution'] = json.dumps(resolved, ensure_ascii=False, separators=(',', ':'))
+        codes = list(models.detector.device_diagnostics) if models.detector is not None else []
+    else:
+        with candidate_file(request['output'], args.output_root) as stream:
+            codes = models.synthesize(request, stream, progress)
     if (type(codes) is not list or len(codes) > 32 or len(set(codes)) != len(codes)
             or any(type(c) is not str or not CODE.fullmatch(c) for c in codes)):
         raise ValueError('invalid-diagnostics')
-    return {'v': 1, 'owner': args.owner, 'generation': args.generation, 'type': 'result',
-            'request': request['request'], 'code': 0, 'diagnostics': codes}
+    return {**result, 'diagnostics': codes}
 
 
 def emit(stream, value):
     raw = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
-    if len(raw) > RESPONSE_BYTES:
+    if len(raw) > (REQUEST_BYTES if 'resolution' in value else RESPONSE_BYTES):
         raise ValueError('oversized-response')
     stream.write(raw)
     stream.flush()
@@ -300,7 +328,7 @@ def serve(args, source, protocol, bootstrap=None, model_factory=None):
     reader = threading.Thread(target=read_frames, args=(source, inbox), daemon=True)
     reader.start()
     # Imports, library prints and native fd-1 warnings must never enter the protocol stream.
-    models = (model_factory or Models)(args, progress, sdk)
+    models = (model_factory or (ResolverModels if getattr(args, 'resolve_worker', False) else Models))(args, progress, sdk)
     emit(protocol, {'v': 1, 'owner': args.owner, 'generation': args.generation, 'type': 'ready'})
     while True:
         raw = inbox.get()
@@ -329,20 +357,29 @@ def main(argv=None):
             with contextlib.redirect_stdout(sys.stderr):
                 return resolve_plan_cli(argv[1:], sys.stdin.buffer, protocol)
     parser = argparse.ArgumentParser()
-    for name in ('model', 'voices', 'output-root', 'owner', 'generation'):
+    resolver_only = bool(argv and argv[0] == '--resolve-worker')
+    if resolver_only:
+        argv.pop(0)
+        # Isolated Python does not include the script directory for sibling imports.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    for name in (('owner', 'generation') if resolver_only else ('model', 'voices', 'output-root', 'owner', 'generation')):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--app-home')
     parser.add_argument('--lid-manifest')
     parser.add_argument('--lid-backend', choices=('torch', 'onnx', 'none'), default='torch')
     parser.add_argument('--lid-dir')
     args = parser.parse_args(argv)
+    args.resolve_worker = resolver_only
     if not UUID.fullmatch(args.owner) or not UUID.fullmatch(args.generation):
         return 2
     if args.lid_backend == 'onnx' and (not args.lid_dir or not Path(args.lid_dir).is_absolute()):
         return 2
     if args.lid_backend == 'torch' and args.lid_dir:
         return 2
-    safe_path(Path(args.output_root))
+    if resolver_only and args.lid_backend == 'none':
+        return 2
+    if not resolver_only:
+        safe_path(Path(args.output_root))
     # Duplicate the private protocol pipe, then redirect fd 1 too (contextlib alone misses native prints).
     with os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0) as protocol:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
