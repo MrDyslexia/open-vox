@@ -293,7 +293,7 @@ export function createSpeechSink(options: SpeechSinkOptions = {}): SpeechSink {
         let snapshot: ModelDevices | undefined;
         let measured: { receivedAt: number; prepMs: number; synthMs: number; chars: number } | undefined;
         activeSession = job.warmup ? undefined : job.sessionID;
-        const valid = () => enabled() && !disposed && mine === generation && !paused() && (job.expires === undefined || job.expires > now());
+        const valid = () => enabled() && !disposed && mine === generation && (job.warmup || !paused()) && (job.expires === undefined || job.expires > now());
         try {
           if (!valid()) continue;
           if (job.warmup && cache && job.plan) {
@@ -396,7 +396,8 @@ export function createSpeechSink(options: SpeechSinkOptions = {}): SpeechSink {
   }) as SpeechSink;
 
   sink.warmup = async () => {
-    if (disposed || !enabled() || paused() || running || !cache || !engine.warmup) return;
+    // Silent preparation is allowed while paused: it makes no sound, and Resume then finds the voice loaded.
+    if (disposed || !enabled() || running || !cache || !engine.warmup) return;
     try {
       const lang = typeof options.narrationLanguage === "function" ? options.narrationLanguage() : options.narrationLanguage ?? "es";
       const plan = createNarrationPlan(lang === "es" ? "Esta frase prepara la voz antes de leer la primera respuesta."

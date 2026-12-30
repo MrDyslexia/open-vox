@@ -27,8 +27,10 @@ talks to the plugin. For usage, see the [README](../README.md).
    error stops the current speech; pausing freezes the playing audio and
    cancels queued and in-flight synthesis (see Pause in the
    [Sidebar block](../README.md#sidebar-block)). The pause flag is
-   held in memory by each plugin instance and changes only through the control
-   channel.
+   held in memory by each plugin instance, changes only through the control
+   channel, and is mirrored with Off/On and the playback rate to
+   `runtime-state.json` (`src/runtime-state.ts`) so a new instance restores the
+   last session's values; instances do not sync live.
 6. `src/player.ts` + `scripts/player.ps1` play the cached audio through one
    persistent `powershell.exe -STA` host (WPF `MediaPlayer`) per plugin
    instance, started on the first narration and stopped when idle. If the host

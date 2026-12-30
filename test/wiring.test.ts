@@ -1268,6 +1268,34 @@ describe("plugin entry point", () => {
     });
   });
 
+  test("Pause, Off/On and playback rate are restored from the last session; a disabled host persists nothing", async () => {
+    const control = (instance: string, requestID: string, action: string) =>
+      ({ kind: "control", instance, sessionID: "ses_a", requestID, action, expires: Date.now() + 1500 });
+    await withPluginEnv("{}", async (home) => {
+      const first = await boot(); const a = await first.status();
+      expect(a).toMatchObject({ paused: false, enabled: true, playbackSpeed: 1 });
+      await first.send(control(a.instance!, "s1", "speed:2"));
+      await first.send(control(a.instance!, "p1", "pause"));
+      await first.hooks.dispose();
+      expect(JSON.parse(readFileSync(join(home, "runtime-state.json"), "utf8"))).toEqual({ paused: true, enabled: true, playbackSpeed: 2 });
+      const second = await boot(); const b = await second.status();
+      expect(b).toMatchObject({ paused: true, enabled: true, playbackSpeed: 2 });
+      await second.send(control(b.instance!, "r1", "resume"));
+      await second.send(control(b.instance!, "d1", "disable"));
+      await second.hooks.dispose();
+      const third = await boot();
+      expect(await third.status()).toMatchObject({ paused: false, enabled: false, playbackSpeed: 2 });
+      await third.hooks.dispose();
+      expect(readFileSync(join(home, "config.json"), "utf8")).toBe("{}");
+    }, "0");
+    await withPluginEnv("{}", async (home) => {
+      const p = await boot(); const s = await p.status();
+      await p.send(control(s.instance!, "p2", "pause"));
+      await p.hooks.dispose();
+      expect(existsSync(join(home, "runtime-state.json"))).toBe(false);
+    });
+  });
+
   test("runtime profile control: status reports the CLI gate, refused cuda13 writes nothing, cpu is always accepted", async () => {
     const control = (instance: string, requestID: string, action: string) =>
       ({ kind: "control", instance, sessionID: "ses_a", requestID, action, expires: Date.now() + 1500 });
